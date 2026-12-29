@@ -8,6 +8,8 @@ pub mod audio;
 pub mod clipboard;
 pub mod controller_backend;
 pub mod controller_host;
+pub mod cursors;
+pub mod explorer;
 pub mod files;
 pub mod fps;
 pub mod image;

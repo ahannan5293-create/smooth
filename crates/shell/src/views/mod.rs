@@ -2,6 +2,8 @@
 pub mod bar;
 pub mod clips;
 pub mod controller;
+pub mod cursors;
+pub mod files;
 pub mod home;
 pub mod menu;
 pub mod perf;
@@ -72,6 +74,8 @@ pub fn title(st: &State, w: &What) -> String {
         What::Island(i) | What::Widget(i) => settings::island_name(*i).into(),
         What::Perf | What::PerfDetail => tr("Performance island").into(),
         What::QuickShare => tr("Send to Phone").into(),
+        What::Files => tr("File Explorer").into(),
+        What::Cursors => tr("Cursor Themes").into(),
     }
 }
 
@@ -107,6 +111,7 @@ pub fn topics(w: &What) -> u32 {
         What::Settings(_) | What::Welcome(_) => VIEW | EDIT | ICONS | UPDATE | WALL,
         What::Perf | What::PerfDetail => STATS | VIEW,
         What::QuickShare => SHARE | VIEW,
+        What::Files | What::Cursors => VIEW | EDIT | ICONS,
     }
 }
 
@@ -184,6 +189,8 @@ pub fn size(st: &State, sh: &Shared, ctx: Ctx, w: &What) -> (f32, f32) {
         What::Perf => perf::compact_size(st, sh),
         What::PerfDetail => perf::detail_size(st, ctx),
         What::QuickShare => quickshare::size(st, ctx),
+        What::Files => files::size(st, ctx),
+        What::Cursors => cursors::size(st, ctx),
     }
 }
 
@@ -234,6 +241,8 @@ pub fn draw(ui: &mut Ui, w: &What) {
         What::Perf => perf::draw_compact(ui),
         What::PerfDetail => perf::draw_detail(ui),
         What::QuickShare => quickshare::draw(ui),
+        What::Files => files::draw(ui),
+        What::Cursors => cursors::draw(ui),
     }
 }
 
@@ -247,6 +256,8 @@ pub fn body(ui: &mut Ui, w: &What) {
         What::Settings(p) => settings::body(ui, *p),
         What::Update => update::body(ui),
         What::Widget(_) | What::Weather | What::Windows(_) => widgets::body(ui, w),
+        What::Files => files::body(ui),
+        What::Cursors => cursors::body(ui),
         _ => {}
     }
 }

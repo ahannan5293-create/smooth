@@ -76,6 +76,18 @@ pub enum Msg {
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
     Picked(Option<(Color, i32, i32, bool)>),
+    // File Explorer.
+    FilesDrives(Vec<smooth_core::explorer::DriveInfo>, Vec<smooth_core::explorer::Shortcut>),
+    FilesListed(u64, String, Result<Vec<smooth_core::explorer::FsEntry>, String>),
+    FilesSearched(u64, String, Vec<smooth_core::explorer::FsEntry>),
+    FilesProgress(smooth_core::explorer::OpProgress),
+    FilesOpDone(Result<String, String>, bool),
+    // Cursor Themes.
+    CursorLibrary(smooth_core::cursors::CursorLibrary),
+    CursorImported(Vec<String>),
+    CursorRolePicked(smooth_core::cursors::CursorRole, String),
+    CursorPreview(String, Option<Pixels>),
+    CursorResult(Result<String, String>, Option<smooth_core::cursors::CursorLibrary>),
 }
 
 /// A way back to the interface's thread, which it wakes up.
@@ -527,5 +539,162 @@ pub fn video_frame(link: &Link, path: String) {
         let frame = os::live_wallpaper::extract_frame(&path, 480);
         let accent = frame.as_ref().and_then(|f| smooth_core::color::accent(&f.rgba()));
         link.send(Msg::VideoFrame(path, frame, accent));
+    });
+}
+
+// --- File Explorer async jobs ---
+
+pub fn explorer_drives(link: &Link) {
+    let link = link.clone();
+    thread("explorer-drives", move || {
+        let drives = os::explorer::list_drives();
+        let shortcuts = os::explorer::shortcuts();
+        link.send(Msg::FilesDrives(drives, shortcuts));
+    });
+}
+
+pub fn explorer_list(link: &Link, req_id: u64, path: String) {
+    let post = link.post(|(id, p, res)| Msg::FilesListed(id, p, res));
+    os::explorer::list_dir_async(req_id, path, post);
+}
+
+pub fn explorer_search(link: &Link, req_id: u64, root: String, query: String, cancel: Arc<AtomicBool>) {
+    let post = link.post(|(id, q, res)| Msg::FilesSearched(id, q, res));
+    os::explorer::search_async(req_id, root, query, cancel, post);
+}
+
+pub fn explorer_mkdir(link: &Link, dir: String, name: String) {
+    let link = link.clone();
+    thread("explorer-mkdir", move || {
+        let res = os::explorer::create_folder(&dir, &name).map(|p| format!("Created {}", smooth_core::explorer::file_name(&p)));
+        link.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+pub fn explorer_rename(link: &Link, path: String, new_name: String) {
+    let link = link.clone();
+    thread("explorer-rename", move || {
+        let res = os::explorer::rename_entry(&path, &new_name).map(|p| format!("Renamed to {}", smooth_core::explorer::file_name(&p)));
+        link.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+pub fn explorer_transfer(link: &Link, sources: Vec<String>, dest_dir: String, is_move: bool, cancel: Arc<AtomicBool>) {
+    let link_done = link.clone();
+    let on_prog = link.post(Msg::FilesProgress);
+    thread("explorer-xfer", move || {
+        let verb = if is_move { "Moved" } else { "Copied" };
+        let res = os::explorer::transfer_items(sources, dest_dir, is_move, cancel, on_prog).map(|n| format!("{verb} {n} {}", if n == 1 { "item" } else { "items" }));
+        link_done.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+pub fn explorer_delete(link: &Link, paths: Vec<String>) {
+    let link = link.clone();
+    thread("explorer-delete", move || {
+        let n = paths.len();
+        let res = os::explorer::delete_to_recycle_bin(&paths).map(|_| format!("Moved {n} {} to Recycle Bin", if n == 1 { "item" } else { "items" }));
+        link.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+// --- Cursor Themes async jobs ---
+
+pub fn cursor_load_library(link: &Link) {
+    let link = link.clone();
+    thread("cursor-lib", move || {
+        let lib = os::cursors::load_library();
+        link.send(Msg::CursorLibrary(lib));
+    });
+}
+
+pub fn cursor_import_files(link: &Link) {
+    let link = link.clone();
+    thread("cursor-pick-files", move || {
+        let paths = os::explorer::pick_files("Import cursor files", Some(("Cursor files", "*.cur;*.ani")), true);
+        if !paths.is_empty() {
+            link.send(Msg::CursorImported(paths));
+        }
+    });
+}
+
+pub fn cursor_import_folder(link: &Link) {
+    let link = link.clone();
+    thread("cursor-pick-folder", move || {
+        if let Some(folder) = os::explorer::pick_folder("Import cursor theme folder") {
+            let paths = os::cursors::scan_cursor_folder(&folder);
+            link.send(Msg::CursorImported(paths));
+        }
+    });
+}
+
+pub fn cursor_pick_role(link: &Link, role: smooth_core::cursors::CursorRole) {
+    let link = link.clone();
+    thread("cursor-pick-role", move || {
+        let title = format!("Choose cursor for {}", role.label());
+        let paths = os::explorer::pick_files(&title, Some(("Cursor files", "*.cur;*.ani")), false);
+        if let Some(p) = paths.into_iter().next() {
+            link.send(Msg::CursorRolePicked(role, p));
+        }
+    });
+}
+
+pub fn cursor_preview(link: &Link, path: String) {
+    let link = link.clone();
+    thread("cursor-preview", move || {
+        let px = os::cursors::load_cursor_preview(&path);
+        link.send(Msg::CursorPreview(path, px));
+    });
+}
+
+pub fn cursor_save(
+    link: &Link,
+    name: String,
+    desc: String,
+    roles: std::collections::BTreeMap<smooth_core::cursors::CursorRole, String>,
+    existing_id: Option<String>,
+    apply_after: bool,
+) {
+    let link = link.clone();
+    thread("cursor-save", move || {
+        let saved = os::cursors::save_theme(&name, &desc, &roles, existing_id.as_deref());
+        match saved {
+            Ok(theme) if apply_after => match os::cursors::apply_theme(&theme) {
+                Ok(lib) => link.send(Msg::CursorResult(Ok(format!("Applied \"{}\"", theme.name)), Some(lib))),
+                Err(e) => link.send(Msg::CursorResult(Err(e), Some(os::cursors::load_library()))),
+            },
+            Ok(theme) => link.send(Msg::CursorResult(Ok(format!("Saved \"{}\"", theme.name)), Some(os::cursors::load_library()))),
+            Err(e) => link.send(Msg::CursorResult(Err(e), None)),
+        }
+    });
+}
+
+pub fn cursor_duplicate(link: &Link, id: String) {
+    let link = link.clone();
+    thread("cursor-dup", move || {
+        match os::cursors::duplicate_theme(&id) {
+            Ok((copy, lib)) => link.send(Msg::CursorResult(Ok(format!("Created \"{}\"", copy.name)), Some(lib))),
+            Err(e) => link.send(Msg::CursorResult(Err(e), None)),
+        }
+    });
+}
+
+pub fn cursor_delete(link: &Link, id: String) {
+    let link = link.clone();
+    thread("cursor-del", move || {
+        match os::cursors::delete_theme(&id) {
+            Ok(lib) => link.send(Msg::CursorResult(Ok("Deleted theme".into()), Some(lib))),
+            Err(e) => link.send(Msg::CursorResult(Err(e), None)),
+        }
+    });
+}
+
+pub fn cursor_restore_defaults(link: &Link) {
+    let link = link.clone();
+    thread("cursor-restore", move || {
+        match os::cursors::restore_defaults() {
+            Ok(lib) => link.send(Msg::CursorResult(Ok("Restored default Windows cursors".into()), Some(lib))),
+            Err(e) => link.send(Msg::CursorResult(Err(e), None)),
+        }
     });
 }

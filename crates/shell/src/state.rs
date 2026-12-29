@@ -51,6 +51,10 @@ pub enum What {
     PerfDetail,
     /// Local Wi-Fi PC-to-phone file transfer panel.
     QuickShare,
+    /// Native Rust File Explorer.
+    Files,
+    /// Windows Mouse Cursor Theme Manager.
+    Cursors,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +79,10 @@ pub enum Menu {
     Stash(u64),
     /// A program that may have nothing but its icon in the notification area.
     Tray(Option<u32>, String),
+    /// Right-click context menu for an entry in Smooth File Explorer.
+    ExplorerEntry(String),
+    /// Right-click context menu for empty space in Smooth File Explorer.
+    ExplorerBg,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +128,18 @@ pub enum Field {
     Filter,
     /// The search in what was copied.
     Clips,
+    /// File Explorer search / filter.
+    FilesSearch,
+    /// File Explorer path bar.
+    FilesPath,
+    /// File Explorer inline rename.
+    FilesRename,
+    /// File Explorer new folder name.
+    FilesNewFolder,
+    /// Cursor theme name.
+    CursorName,
+    /// Cursor theme description.
+    CursorDesc,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -247,6 +267,51 @@ pub enum Act {
     ControllerProfile(String),
     ControllerTest,
     ControllerRefreshDiag,
+    // File Explorer actions.
+    FilesOpen(String),
+    FilesGo(String),
+    FilesBack,
+    FilesForward,
+    FilesUp,
+    FilesRefresh,
+    FilesView(smooth_core::explorer::ViewMode),
+    FilesSort(smooth_core::explorer::SortKey),
+    FilesToggleHidden,
+    FilesSelect(String, bool),
+    FilesSelectAll,
+    FilesClearSelection,
+    FilesNewFolderStart,
+    FilesNewFolderCommit,
+    FilesRenameStart(String),
+    FilesRenameCommit,
+    FilesEditCancel,
+    FilesCopy(Vec<String>),
+    FilesCut(Vec<String>),
+    FilesPaste,
+    FilesDeleteAsk(Vec<String>),
+    FilesDeleteConfirm,
+    FilesDeleteCancel,
+    FilesProperties(Option<String>),
+    FilesPropertiesNative(String),
+    FilesCancelOp,
+    FilesSearchClear,
+    FilesEditPath,
+    FilesDismissError,
+    // Cursor Theme Manager actions.
+    CursorImportFiles,
+    CursorImportFolder,
+    CursorAssignFile(smooth_core::cursors::CursorRole),
+    CursorClearRole(smooth_core::cursors::CursorRole),
+    CursorSelectTheme(String),
+    CursorNewDraft,
+    CursorSaveTheme,
+    CursorApplyCurrent,
+    CursorDuplicateTheme(String),
+    CursorDeleteAsk(String),
+    CursorDeleteConfirm,
+    CursorDeleteCancel,
+    CursorRestoreDefaults,
+    CursorDismissBanner,
     Quit,
     RestartExplorer,
 }
@@ -400,6 +465,86 @@ impl QuickShareState {
     }
 }
 
+/// UI state for the native Smooth File Explorer.
+#[derive(Clone, Debug, Default)]
+pub struct ExplorerState {
+    pub drives: Vec<smooth_core::explorer::DriveInfo>,
+    pub shortcuts: Vec<smooth_core::explorer::Shortcut>,
+    pub history: smooth_core::explorer::History,
+    pub path: String,
+    pub entries: Vec<smooth_core::explorer::FsEntry>,
+    pub search_results: Option<Vec<smooth_core::explorer::FsEntry>>,
+    pub sort_key: smooth_core::explorer::SortKey,
+    pub sort_order: smooth_core::explorer::SortOrder,
+    pub view: smooth_core::explorer::ViewMode,
+    pub show_hidden: bool,
+    pub selected: HashSet<String>,
+    pub anchor: Option<String>,
+    pub clipboard: Option<smooth_core::explorer::FileClipboard>,
+    pub loading: bool,
+    pub searching: bool,
+    pub editing_path: bool,
+    pub new_folder: bool,
+    pub renaming: Option<String>,
+    pub delete_confirm: Option<Vec<String>>,
+    pub properties: Option<String>,
+    pub progress: Option<smooth_core::explorer::OpProgress>,
+    pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub error: Option<String>,
+    pub status: Option<String>,
+    pub req_id: u64,
+    pub search_req_id: u64,
+}
+
+impl ExplorerState {
+    pub fn active_entries(&self) -> &[smooth_core::explorer::FsEntry] {
+        self.search_results.as_deref().unwrap_or(&self.entries)
+    }
+    pub fn visible(&self, query: &str) -> Vec<usize> {
+        // When deep search results are loaded, don't filter them out further by an empty/matching substring.
+        let filter = if self.search_results.is_some() { "" } else { query };
+        smooth_core::explorer::visible_indices(self.active_entries(), self.sort_key, self.sort_order, self.show_hidden, filter)
+    }
+    pub fn selected_list(&self) -> Vec<String> {
+        self.active_entries().iter().filter(|e| self.selected.contains(&e.path)).map(|e| e.path.clone()).collect()
+    }
+    pub fn entry(&self, path: &str) -> Option<&smooth_core::explorer::FsEntry> {
+        self.active_entries().iter().find(|e| e.path == path).or_else(|| self.entries.iter().find(|e| e.path == path))
+    }
+}
+
+/// UI state for the Windows Cursor Theme Manager.
+#[derive(Clone, Default)]
+pub struct CursorState {
+    pub library: smooth_core::cursors::CursorLibrary,
+    /// Theme currently loaded into the editor (`None` = unsaved new draft).
+    pub editing_id: Option<String>,
+    /// Role -> absolute path to `.cur`/`.ani` file currently staged in the editor.
+    pub draft_roles: BTreeMap<smooth_core::cursors::CursorRole, String>,
+    /// Cached decoded cursor preview bitmaps keyed by file path.
+    pub previews: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
+    pub previews_wanted: RefCell<HashSet<String>>,
+    /// Number of roles automatically matched in the last import.
+    pub auto_matched: usize,
+    pub delete_confirm: Option<String>,
+    pub busy: bool,
+    pub notice: Option<(String, bool)>,
+    pub initialized: bool,
+}
+
+impl CursorState {
+    pub fn preview(&self, path: &str) -> Option<Rc<Bitmap>> {
+        let map = self.previews.borrow();
+        match map.get(path) {
+            Some(v) => v.clone(),
+            None => {
+                self.previews_wanted.borrow_mut().insert(path.to_string());
+                None
+            }
+        }
+    }
+}
+
 pub struct State {
     pub cfg: Config,
     pub look: os::util::SystemLook,
@@ -476,6 +621,8 @@ pub struct State {
     pub live_status: LiveStatus,
     pub quick_share: QuickShareState,
     pub controller: os::controller_host::HostSnapshot,
+    pub files: ExplorerState,
+    pub cursors: CursorState,
     pub recent: Vec<(String, String)>,
     pub timer: Option<Timer>,
 
@@ -570,6 +717,8 @@ impl State {
             live_status: LiveStatus::Idle,
             quick_share: QuickShareState::default(),
             controller: os::controller_host::HostSnapshot::default(),
+            files: ExplorerState::default(),
+            cursors: CursorState::default(),
             recent: vec![],
             timer: None,
             tab: Tab::Stash,

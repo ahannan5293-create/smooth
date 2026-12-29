@@ -203,6 +203,9 @@ fn rows(l: &mut List, p: Page) {
             l.section(tr("Quick Share"));
             l.button(tr("Send to Phone"), tr("Share files over local Wi-Fi with a QR code"), tr("Open"), Act::Open(What::QuickShare));
             l.pick(tr("Session timeout"), "", picks!(cfg.quick_share.ttl_minutes, quick_share.ttl_minutes; "5 min" => 5, "15 min" => 15, "30 min" => 30));
+            l.section(tr("Tools"));
+            l.button(tr("File Explorer"), tr("Browse drives, manage files and folders"), tr("Open"), Act::Open(What::Files));
+            l.button(tr("Cursor Themes"), tr("Import, preview and apply Windows cursor themes"), tr("Open"), Act::Open(What::Cursors));
         }
         Page::Look => {
             l.section(tr("Glass"));

@@ -121,8 +121,10 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             v.push(app_hit(st, &a.id, s + known));
         }
     }
-    let commands: [(&'static str, char, Act); 15] = [
+    let commands: [(&'static str, char, Act); 17] = [
         ("Settings", g::SETTINGS, Act::Open(What::Settings(Page::General))),
+        ("File Explorer", g::FOLDER, Act::Open(What::Files)),
+        ("Cursor Themes", g::BRUSH, Act::Open(What::Cursors)),
         ("Lock", g::LOCK, Act::Session(Session::Lock)),
         ("Sleep", g::MOON, Act::Session(Session::Sleep)),
         ("Restart", g::RESTART, Act::Session(Session::Restart)),

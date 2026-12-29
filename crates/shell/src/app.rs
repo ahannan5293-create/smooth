@@ -470,6 +470,12 @@ impl App {
                 self.to.loader.load(k);
             }
         }
+        let cursor_wanted: Vec<String> = self.st.cursors.previews_wanted.borrow_mut().drain().collect();
+        for path in cursor_wanted {
+            if self.st.cursors.previews.borrow_mut().insert(path.clone(), None).is_none() {
+                jobs::cursor_preview(&self.link, path);
+            }
+        }
         self.check_focus();
         self.demand();
         crate::uia::publish(self);
@@ -1187,6 +1193,104 @@ impl App {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
             Msg::Picked(p) => self.picked(p),
+            Msg::FilesDrives(drives, shortcuts) => {
+                st.files.drives = drives;
+                st.files.shortcuts = shortcuts;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::FilesListed(req_id, path, res) => {
+                if req_id != st.files.req_id {
+                    return;
+                }
+                st.files.loading = false;
+                st.files.path = path;
+                match res {
+                    Ok(entries) => {
+                        st.files.entries = entries;
+                        st.files.error = None;
+                    }
+                    Err(err) => {
+                        st.files.entries.clear();
+                        st.files.error = Some(err);
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Msg::FilesSearched(req_id, _query, results) => {
+                if req_id != st.files.search_req_id {
+                    return;
+                }
+                st.files.searching = false;
+                st.files.search_results = Some(results);
+                self.dirty |= topic::VIEW;
+            }
+            Msg::FilesProgress(prog) => {
+                st.files.progress = Some(prog);
+                self.dirty |= topic::VIEW;
+            }
+            Msg::FilesOpDone(res, refresh) => {
+                st.files.progress = None;
+                st.files.cancel_flag = None;
+                match res {
+                    Ok(msg) => {
+                        st.files.status = Some(msg);
+                        st.files.error = None;
+                    }
+                    Err(err) => {
+                        if err != "Cancelled" {
+                            st.files.error = Some(err);
+                        } else {
+                            st.files.status = Some("Operation cancelled".into());
+                        }
+                    }
+                }
+                if refresh && !st.files.path.is_empty() {
+                    let p = st.files.path.clone();
+                    self.files_go(p, false);
+                } else {
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Msg::CursorLibrary(lib) => {
+                st.cursors.library = lib;
+                st.cursors.initialized = true;
+                self.dirty |= topic::VIEW;
+            }
+            Msg::CursorImported(paths) => {
+                self.cursor_ingest_paths(paths);
+            }
+            Msg::CursorRolePicked(role, path) => {
+                st.cursors.draft_roles.insert(role, path.clone());
+                st.cursors.previews.borrow_mut().remove(&path);
+                self.dirty |= topic::VIEW | topic::ICONS;
+            }
+            Msg::CursorPreview(path, pixels) => {
+                let bmp = pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                st.cursors.previews.borrow_mut().insert(path, bmp);
+                self.dirty |= topic::VIEW | topic::ICONS;
+            }
+            Msg::CursorResult(res, lib) => {
+                st.cursors.busy = false;
+                if let Some(lib) = lib {
+                    st.cursors.library = lib;
+                }
+                match res {
+                    Ok(msg) => {
+                        st.cursors.notice = Some((msg, false));
+                        // If we saved a new theme and it matches the current draft name, link editing_id.
+                        if st.cursors.editing_id.is_none() {
+                            let cur_name = st.draft(Field::CursorName).trim().to_string();
+                            if let Some(found) = st.cursors.library.themes.iter().find(|t| t.name.eq_ignore_ascii_case(&cur_name)) {
+                                st.cursors.editing_id = Some(found.id.clone());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        st.cursors.notice = Some((err, true));
+                    }
+                }
+                self.dirty |= topic::VIEW;
+            }
         }
     }
 
@@ -1966,6 +2070,21 @@ impl App {
                 }
                 self.st.autostart = crate::install::autostart();
                 self.st.claude_ready = crate::install::claude_ready();
+            }
+            What::Files => {
+                jobs::explorer_drives(&self.link);
+                if self.st.files.path.is_empty() {
+                    let start = smooth_platform::explorer::default_dir();
+                    self.files_go(start, true);
+                } else {
+                    let p = self.st.files.path.clone();
+                    self.files_go(p, false);
+                }
+            }
+            What::Cursors => {
+                if !self.st.cursors.initialized {
+                    jobs::cursor_load_library(&self.link);
+                }
             }
             _ => {}
         }
