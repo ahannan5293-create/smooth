@@ -208,7 +208,7 @@ pub fn format_speed(bytes_per_sec: f64) -> String {
         (bps / 1024.0, "KB/s")
     };
     let s = if unit == "KB/s" || v >= 100.0 { format!("{v:.0}") } else { format!("{v:.1}") };
-    let s = if i18n::polish() { s.replace('.', ",") } else { s };
+    let s = if i18n::decimal_comma() { s.replace('.', ",") } else { s };
     format!("{s} {unit}")
 }
 
@@ -289,7 +289,7 @@ mod tests {
 
     #[test]
     fn formatting_never_fabricates_unavailable_metrics() {
-        i18n::set_polish(false);
+        i18n::set_language("en");
         assert_eq!(format_fps(None), "—");
         assert_eq!(format_fps(Some(143.6)), "144");
         assert_eq!(format_fps(Some(0.0)), "—");
@@ -299,8 +299,8 @@ mod tests {
         assert_eq!(format_speed(512.0 * 1024.0), "512 KB/s");
         assert_eq!(format_speed(1.5 * 1_048_576.0), "1.5 MB/s");
         assert_eq!(format_speed(125.4 * 1_048_576.0), "125 MB/s");
-        i18n::set_polish(true);
+        i18n::set_language("pl");
         assert_eq!(format_speed(1.5 * 1_048_576.0), "1,5 MB/s");
-        i18n::set_polish(false);
+        i18n::set_language("en");
     }
 }

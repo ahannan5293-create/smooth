@@ -96,7 +96,7 @@ pub fn draw_compact(ui: &mut Ui) {
         format_fps(st.perf_fps),
         tr("FPS"),
         format_percent(Some(st.stats.cpu)),
-        format_percent(st.stats.gpu),
+        format_percent(st.stats.gpus.first().map(|g| g.load)),
         format_percent(ram_ratio(st)),
         format_speed(st.stats.down),
         format_speed(st.stats.up)
@@ -107,7 +107,7 @@ pub fn draw_compact(ui: &mut Ui) {
 fn compact_layout(f: &mut Flow, st: &State) {
     let c = f.ui.as_ref().map_or(st.pal, |u| u.c);
     let cpu = Some(st.stats.cpu);
-    let gpu = st.stats.gpu;
+    let gpu = st.stats.gpus.first().map(|g| g.load);
     let ram = ram_ratio(st);
 
     f.gap(14.0);
@@ -192,7 +192,7 @@ pub fn draw_detail(ui: &mut Ui) {
     let cols = a.cut_top(82.0).columns(3, 8.0);
     a.cut_top(10.0);
     let cpu_v = Some(st.stats.cpu);
-    let gpu_v = st.stats.gpu;
+    let gpu_v = st.stats.gpus.first().map(|g| g.load);
     let ram_v = ram_ratio(st);
     for (r, (label, val, sub, hist)) in cols.into_iter().zip([
         ("CPU", cpu_v, String::new(), Some(history_slice(&st.cpu, 30))),
@@ -216,11 +216,12 @@ pub fn draw_detail(ui: &mut Ui) {
         for (i, adapter) in st.stats.gpus.iter().enumerate() {
             let mut row = a.cut_top(22.0);
             a.cut_top(4.0);
-            ui.text(&format_adapter_luid(adapter.luid, i), row.cut_left(64.0), 11.5, 400, c.dim);
-            ui.right(&format_percent(Some(adapter.usage)), row.cut_right(42.0), 11.5, 600, c.text);
+            let label = if adapter.name.is_empty() { format_adapter_luid(i as u64, i) } else { adapter.name.clone() };
+            ui.text(&label, row.cut_left(140.0), 11.5, 400, c.dim);
+            ui.right(&format_percent(Some(adapter.load)), row.cut_right(42.0), 11.5, 600, c.text);
             let bar = rect(row.x + 6.0, row.cy() - 2.5, (row.w - 12.0).max(1.0), 5.0);
             ui.p.fill(bar, 2.5, c.track);
-            ui.p.fill(rect(bar.x, bar.y, (bar.w * adapter.usage).max(if adapter.usage > 0.0 { 5.0 } else { 0.0 }), bar.h), 2.5, load_color(&c, adapter.usage));
+            ui.p.fill(rect(bar.x, bar.y, (bar.w * adapter.load).max(if adapter.load > 0.0 { 5.0 } else { 0.0 }), bar.h), 2.5, load_color(&c, adapter.load));
         }
         a.cut_top(8.0);
     }

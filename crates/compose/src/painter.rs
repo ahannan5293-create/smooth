@@ -14,7 +14,8 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::{Matrix3x2, Vector2};
 
 const ICONS: &str = "Segoe Fluent Icons";
-const ICONS_FALLBACK: &str = "Segoe MDL2 Assets";
+/// What Windows 10 has instead. Its glyphs do not sit in the middle of their box, and two are missing.
+const OLD_ICONS: &str = "Segoe MDL2 Assets";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Align {
@@ -39,12 +40,17 @@ type Key = (u32, u16, Align, bool, bool);
 /// Fonts; the same for every device.
 pub struct Shared {
     dwrite: IDWriteFactory,
+    old_icons: bool,
     formats: RefCell<HashMap<Key, IDWriteTextFormat>>,
     family: RefCell<(HSTRING, HSTRING)>,
+    /// The language of the texts. It decides which typeface stands in for signs that the chosen one does not have.
+    locale: RefCell<HSTRING>,
     round: ID2D1StrokeStyle,
     /// Figures of equal width, so clocks and percentages do not wobble.
     tabular: IDWriteTypography,
     widths: RefCell<Widths>,
+    /// Texts that did not fit where they were drawn, once somebody asked for them.
+    cut: RefCell<Option<std::collections::BTreeSet<String>>>,
 }
 
 /// The size of a line of text, by its text, size and weight.
@@ -57,14 +63,19 @@ impl Shared {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let tabular = dwrite.CreateTypography()?;
             tabular.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 })?;
-            Ok(Self {
+            let mut s = Self {
                 dwrite,
+                old_icons: false,
                 tabular,
                 widths: Default::default(),
+                cut: Default::default(),
                 formats: Default::default(),
                 family: RefCell::new(("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into())),
+                locale: Default::default(),
                 round: factory.cast::<ID2D1Factory>()?.CreateStrokeStyle(&cap, None)?,
-            })
+            };
+            s.old_icons = !s.has_family(ICONS);
+            Ok(s)
         }
     }
     /// Empty name: the system's own typeface.
@@ -73,6 +84,47 @@ impl Shared {
         *self.family.borrow_mut() = if sys { ("Segoe UI Variable Text".into(), "Segoe UI Variable Display".into()) } else { (name.into(), name.into()) };
         self.formats.borrow_mut().clear();
         self.widths.borrow_mut().clear();
+    }
+    /// Texts that were drawn since the last call and had to be cut. Nothing is collected before the first one.
+    pub fn cut(&self) -> Vec<String> {
+        self.cut.replace(Some(Default::default())).into_iter().flatten().collect()
+    }
+    /// A tag such as `ja-JP`.
+    pub fn set_locale(&self, tag: &str) {
+        if *self.locale.borrow() != tag {
+            *self.locale.borrow_mut() = tag.into();
+            self.formats.borrow_mut().clear();
+            self.widths.borrow_mut().clear();
+        }
+    }
+    /// The typefaces there are, by the names they have in the language of the texts. Those made of signs are left out, since
+    /// nobody could read anything in them.
+    pub fn families(&self) -> Vec<String> {
+        let name = |c: &IDWriteFontCollection, i: u32| -> Result<Option<String>> {
+            unsafe {
+                let f = c.GetFontFamily(i)?;
+                if f.GetFont(0)?.IsSymbolFont().as_bool() {
+                    return Ok(None);
+                }
+                let names = f.GetFamilyNames()?;
+                let (mut at, mut ok) = (0, BOOL(0));
+                for l in [&*self.locale.borrow(), h!("en-us")] {
+                    if !ok.as_bool() {
+                        names.FindLocaleName(l, &mut at, &mut ok)?;
+                    }
+                }
+                let at = if ok.as_bool() { at } else { 0 };
+                let mut text = vec![0; names.GetStringLength(at)? as usize + 1];
+                names.GetString(at, &mut text)?;
+                Ok(Some(String::from_utf16_lossy(&text[..text.len() - 1])))
+            }
+        };
+        let mut c = None;
+        let count = unsafe { self.dwrite.GetSystemFontCollection(&mut c, true).ok().and(c.as_ref()).map_or(0, |c| c.GetFontFamilyCount()) };
+        let mut all: Vec<String> = c.iter().flat_map(|c| (0..count).filter_map(|i| name(c, i).ok().flatten())).collect();
+        all.sort_by_cached_key(|n| n.to_lowercase());
+        all.dedup();
+        all
     }
     pub fn has_family(&self, name: &str) -> bool {
         unsafe {
@@ -89,13 +141,13 @@ impl Shared {
         unsafe {
             let fam = self.family.borrow();
             let name = if icon {
-                HSTRING::from(if self.has_family(ICONS) { ICONS } else { ICONS_FALLBACK })
+                HSTRING::from(if self.old_icons { OLD_ICONS } else { ICONS })
             } else if size >= 18.0 {
                 fam.1.clone()
             } else {
                 fam.0.clone()
             };
-            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))?;
+            let f = self.dwrite.CreateTextFormat(&name, None, DWRITE_FONT_WEIGHT(weight as i32), DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, &*self.locale.borrow())?;
             f.SetTextAlignment(match align {
                 Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -136,6 +188,16 @@ impl Shared {
             w.insert(key, out);
         }
         out
+    }
+    /// How far below the middle of the line its letters stand.
+    pub fn baseline(&self, text: &str, size: f32, weight: u16) -> f32 {
+        let (mut m, mut n) = ([DWRITE_LINE_METRICS::default()], 0);
+        let ok = self.layout(text, size, weight, None).and_then(|l| unsafe { l.GetLineMetrics(Some(&mut m), &mut n) });
+        if ok.is_ok() {
+            m[0].baseline - m[0].height / 2.0
+        } else {
+            0.0
+        }
     }
     /// Which character is at `x`.
     pub fn char_at(&self, text: &str, size: f32, weight: u16, x: f32) -> usize {
@@ -291,6 +353,20 @@ impl<'a> Painter<'a> {
             unsafe { self.dc.DrawGeometry(&g, &b, width, &self.gfx.shared.round) }
         }
     }
+    /// Closed outlines filled with a colour. One inside of another is a hole.
+    pub fn contours(&self, all: &[Vec<(f32, f32)>], col: Color) {
+        let g = self.path(|s| unsafe {
+            for o in all {
+                let Some((first, rest)) = o.split_first() else { continue };
+                s.BeginFigure(v2(first.0, first.1), D2D1_FIGURE_BEGIN_FILLED);
+                rest.iter().for_each(|p| s.AddLine(v2(p.0, p.1)));
+                s.EndFigure(D2D1_FIGURE_END_CLOSED);
+            }
+        });
+        if let (Some(g), Some(b)) = (g, self.brush(col)) {
+            unsafe { self.dc.FillGeometry(&g, &b, None) }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn ring(&self, x: f32, y: f32, radius: f32, width: f32, value: f32, col: Color, track: Color) {
         self.arc(x, y, radius, width, 0.0, 1.0, track);
@@ -333,6 +409,12 @@ impl<'a> Painter<'a> {
     }
     /// One line, vertically centred in `a`, ending with an ellipsis when it does not fit.
     pub fn text(&self, s: &str, a: Rect, t: TextStyle) {
+        if let Some(cut) = self.gfx.shared.cut.borrow_mut().as_mut() {
+            let (w, h) = self.gfx.shared.measure(s, t.size, t.weight, t.wrap.then_some(a.w));
+            if a.w > 0.0 && if t.wrap { h > a.h + 0.5 } else { w > a.w + 0.5 } {
+                cut.insert(s.to_string());
+            }
+        }
         if s.is_empty() || a.w <= 0.0 || !self.sees(a) {
             return;
         }
@@ -360,10 +442,22 @@ impl<'a> Painter<'a> {
         }
         let Some(b) = self.brush(col) else { return };
         unsafe {
-            let Ok(f) = self.gfx.shared.format(size, 400, Align::Center, false, true) else { return };
+            let sh = &self.gfx.shared;
+            let Ok(f) = sh.format(size, 400, Align::Center, false, true) else { return };
             let mut buf = [0u16; 2];
-            let grow = a.inset(-size, -size);
-            self.dc.DrawText(glyph.encode_utf16(&mut buf), &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            let mut grow = a.inset(-size, -size);
+            let glyph = match glyph {
+                '\u{eea0}' if sh.old_icons => '\u{e7f1}',
+                '\u{ed1a}' if sh.old_icons => '\u{e7b3}',
+                g => g,
+            };
+            let text = glyph.encode_utf16(&mut buf);
+            if sh.old_icons {
+                if let Ok(o) = sh.dwrite.CreateTextLayout(text, &f, grow.w, grow.h).and_then(|l| l.GetOverhangMetrics()) {
+                    grow = grow.offset((o.left - o.right) / 2.0, (o.top - o.bottom) / 2.0);
+                }
+            }
+            self.dc.DrawText(text, &f, &r(grow), &b, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         }
     }
     fn upload(&self, b: &Bitmap) -> Option<ID2D1Bitmap1> {
