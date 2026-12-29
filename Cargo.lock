@@ -768,7 +768,7 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 
 [[package]]
 name = "smooth-compose"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "smooth-motion",
  "smooth-shapes",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "smooth-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "miniz_oxide",
  "qrcode",
@@ -791,11 +791,11 @@ dependencies = [
 
 [[package]]
 name = "smooth-motion"
-version = "0.6.1"
+version = "0.7.0"
 
 [[package]]
 name = "smooth-platform"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "controller-net",
@@ -814,14 +814,14 @@ dependencies = [
 
 [[package]]
 name = "smooth-shapes"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "smooth-shell"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "controller-input",

@@ -5,7 +5,7 @@ use crate::ui::*;
 use smooth_core::config::{Count, Island, Showing, Units};
 use smooth_core::date::{Date, DAY};
 use smooth_core::feeds::air_level;
-use smooth_core::i18n::{capital, plural, span, tr, weekday, weekday_short};
+use smooth_core::i18n::{capital, pair, plural, span, tr, weekday, weekday_short};
 use smooth_core::usage::{seats, Plan, Window};
 use smooth_core::{rect, Rect};
 use smooth_platform::media::{Button, Cmd, Player};
@@ -108,7 +108,7 @@ pub fn draw(ui: &mut Ui, w: &What) {
             let Some((g, others)) = st.stats.gpus.split_first() else {
                 return ui.empty(a, g::INFO, tr("No graphics card found"), "");
             };
-            lately(ui, &mut a, g.load, &st.gpu);
+            lately(ui, &mut a, g.load, st.gpu.of(g.id));
             let r = a.cut_top(CARD);
             card(ui, rect(r.x, r.y - 4.0, r.w, r.h - 4.0), g);
             for g in others {
@@ -300,7 +300,7 @@ fn card(ui: &mut Ui, r: Rect, g: &Gpu) {
     let mut q = r.inset(14.0, 10.0);
     let mut t = q.cut_top(20.0);
     if let Some(v) = g.celsius {
-        ui.right(&celsius(v), t.cut_right(52.0), 13.0, 600, c.text);
+        ui.right(&temperature(ui.st, v), t.cut_right(60.0), 13.0, 600, c.text);
     }
     ui.text(&g.name, t, 13.0, 600, c.text);
     t = q.cut_top(20.0);
@@ -484,7 +484,7 @@ const PAIR: f32 = 32.0;
 /// The worst that is about to happen to an account.
 fn trouble(p: &Plan, now: i64) -> Option<String> {
     let soon = p.windows.iter().filter(|w| w.used < 99.5).filter_map(|w| Some((w.runs_out(now)?, w)));
-    soon.min_by_key(|s| s.0).map(|(s, w)| format!("{}: {}", window_name(w), tr("at this pace runs out in {}").replace("{}", &span(s))))
+    soon.min_by_key(|s| s.0).map(|(s, w)| pair(window_name(w), tr("at this pace runs out in {}").replace("{}", &span(s))))
 }
 fn plan_height(p: &Plan, now: i64) -> f32 {
     let lines = trouble(p, now).is_some() as u8 + (p.spare > 0) as u8 + p.balance.is_some() as u8;
@@ -694,7 +694,7 @@ fn github(ui: &mut Ui, mut a: Rect) {
     }
     a.cut_top(12.0);
     let weeks = 24;
-    let first = today.week_start(st.cfg.general.week_starts_monday).add(-(weeks - 1) * 7);
+    let first = today.week_start(st.first_day()).add(-(weeks - 1) * 7);
     let cell = (a.w + 3.0) / weeks as f32;
     for d in &st.github {
         let n = d.0.days() - first.days();
@@ -727,7 +727,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     let name = match st.screen_day {
         0 => tr("Today").to_string(),
         -1 => tr("Yesterday").to_string(),
-        _ => smooth_core::i18n::long_date(day),
+        _ => st.long_date(day),
     };
     ui.text(tr("Screen time"), h, 15.0, 600, c.text);
     let mut t = a.cut_top(60.0);
@@ -735,7 +735,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     ui.text(&name, rect(t.x, t.y + 35.0, t.w, 18.0), 12.5, 400, c.dim);
     t = a.cut_top(118.0);
     a.cut_top(8.0);
-    let first = day.week_start(st.cfg.general.week_starts_monday);
+    let first = day.week_start(st.first_day());
     let week: Vec<_> = (0..7).map(|i| first.add(i)).collect();
     let max = week.iter().map(|d| st.screen.total(*d)).max().unwrap_or(0).max(3600) as f32;
     for (d, r) in week.into_iter().zip(t.columns(7, 8.0)) {
@@ -754,7 +754,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
             if d == day { c.text } else { c.faint },
         );
         if d <= today {
-            ui.spot(r, &format!("{}: {}", weekday(d.weekday()), span(st.screen.total(d))), 9.0, Act::ScreenDay(d.days() - today.days())).role = Role::Radio(d == day);
+            ui.spot(r, &pair(weekday(d.weekday()), span(st.screen.total(d))), 9.0, Act::ScreenDay(d.days() - today.days())).role = Role::Radio(d == day);
         }
     }
     let top = st.screen.top(day, 6);

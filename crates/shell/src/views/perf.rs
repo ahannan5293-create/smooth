@@ -196,7 +196,7 @@ pub fn draw_detail(ui: &mut Ui) {
     let ram_v = ram_ratio(st);
     for (r, (label, val, sub, hist)) in cols.into_iter().zip([
         ("CPU", cpu_v, String::new(), Some(history_slice(&st.cpu, 30))),
-        (tr("GPU"), gpu_v, String::new(), if gpu_v.is_some() { Some(history_slice(&st.gpu, 30)) } else { None }),
+        (tr("GPU"), gpu_v, String::new(), st.stats.gpus.first().map(|g| history_slice(st.gpu.of(g.id), 30))),
         (tr("RAM"), ram_v, if st.stats.mem_total > 0 { format!("{} / {}", bytes(st.stats.mem_used), bytes(st.stats.mem_total)) } else { String::new() }, None),
     ]) {
         ui.card(r);

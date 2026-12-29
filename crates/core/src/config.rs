@@ -153,6 +153,18 @@ choice!(
 );
 choice!(MotionSpeed { Normal, Relaxed, Snappy });
 choice!(Clock { Auto, H24, H12 });
+choice!(
+    /// The day a week begins with. `Auto`: the one Windows has for the region.
+    Week { Auto, Monday, Saturday, Sunday }
+);
+choice!(
+    /// The calendars a day can be shown in. `Off` is only for the second one.
+    Calendar { Off, Gregorian, Persian, Islamic, Hebrew, Chinese, Vietnamese, Korean }
+);
+impl Calendar {
+    /// Those whose months can be the ones on show.
+    pub const MAIN: [Self; 4] = [Self::Gregorian, Self::Persian, Self::Islamic, Self::Hebrew];
+}
 choice!(Units { Celsius, Fahrenheit });
 choice!(
     /// How Start shows all apps: as tiles, or as a list under letters.
@@ -272,6 +284,7 @@ pub enum Tile {
     BatterySaver,
     Microphones,
     Cast,
+    Project,
     Accessibility,
 }
 
@@ -294,6 +307,7 @@ impl Tile {
         Tile::BatterySaver,
         Tile::Microphones,
         Tile::Cast,
+        Tile::Project,
         Tile::Accessibility,
     ];
     /// The wide ones come first, and also say how things stand.
@@ -416,7 +430,11 @@ pub struct General {
     /// Win+S opens our search, not that of Windows.
     pub search_key: bool,
     pub clock: Clock,
-    pub week_starts_monday: bool,
+    pub week: Week,
+    /// What months, days and years are counted by.
+    pub calendar: Calendar,
+    /// Another one, whose days stand below those of the month.
+    pub second_calendar: Calendar,
     pub welcomed: bool,
     /// Ask GitHub for new versions.
     pub updates: bool,
@@ -480,6 +498,8 @@ pub struct Bar {
     pub edge_glow: bool,
     /// A thin line stays at the edge while the bar is hidden.
     pub line: bool,
+    /// It comes out while a program wants the user.
+    pub on_alert: bool,
     /// Only while the bar never hides.
     pub reserve_space: bool,
     /// How far the bar is from the edge of the screen, in units of the interface.
@@ -523,6 +543,8 @@ pub struct Bar {
     pub desktops: Desks,
     pub scrolling: Scrolling,
     pub gpu: GpuShows,
+    /// The name of the graphics card to measure. Empty is the busiest one.
+    pub card: String,
     /// App ids. `None` until the first change: then the taskbar's own pins are used.
     pub pins: Option<Vec<String>>,
     pub hidden_apps: Vec<String>,
@@ -534,10 +556,13 @@ pub struct Bar {
     /// Start follows the bar until its first edit.
     pub start_button: StartButton,
     pub start_pins: Option<crate::start::StartPins>,
-    /// Persistent notification icon identities, in the order they were pinned.
+    /// Persistent notification icon identities, in the order they were pinned: `guid:…`, or what `tray_key` says.
     pub tray_pins: Vec<String>,
     /// The others the way somebody has put them. New ones come last.
     pub tray_order: Vec<String>,
+    /// Apps that are brought back by their icon in the notification area while they have no window. Starting them again would
+    /// give a second one.
+    pub by_tray: Vec<String>,
     /// Those that nobody wants to see.
     pub tray_hidden: Vec<String>,
     /// An arrow next to the pinned ones opens the others, instead of the quick settings.
@@ -743,11 +768,32 @@ impl Bar {
         self.screens.retain(|_, s| *s != OnScreen::default());
         let (pins, hidden, start) = (&self.pins, &self.hidden_apps, &self.start_pins);
         self.profiles.retain(|id, _| pins.iter().flatten().chain(hidden).any(|p| p == id) || start.as_ref().is_some_and(|s| s.contains(id)));
+        for keys in [&mut self.tray_pins, &mut self.tray_order, &mut self.tray_hidden] {
+            let mut seen = std::collections::HashSet::new();
+            *keys = keys.iter().map(|k| lasting(k)).filter(|k| seen.insert(k.clone())).collect();
+        }
+        self.tray_hidden.retain(|k| !self.tray_pins.contains(k));
         self.distance = if self.distance.is_finite() { self.distance.clamp(0.0, Bar::DISTANCE_MAX).round() } else { 8.0 };
         self.growth = if self.growth.is_finite() { self.growth.clamp(Bar::GROWTH_MIN, Bar::GROWTH_MAX) } else { 1.4 };
         self.recent = self.recent.min(Bar::RECENT_MAX);
         self.icon_size = if self.icon_size.is_finite() { self.icon_size.clamp(Bar::ICON_SIZE_MIN, Bar::ICON_SIZE_MAX).round() } else { 26.0 };
     }
+}
+
+/// How a tray icon without a GUID is remembered: by its owner, such as `app:chat`, and the number it has there. Some programs take
+/// the handle of a window or an address in memory for that number, and have another one after every start. Nobody counts that
+/// far, so a large number is left out.
+pub fn tray_key(owner: &str, number: u32) -> String {
+    if number > 0xFFFF {
+        format!("{owner}:any")
+    } else {
+        format!("{owner}:{number}")
+    }
+}
+/// The same for one that was written down with such a number.
+fn lasting(key: &str) -> String {
+    let named = !key.starts_with("guid:");
+    key.rsplit_once(':').filter(|_| named).and_then(|(owner, n)| Some(tray_key(owner, n.parse().ok()?))).unwrap_or_else(|| key.into())
 }
 
 /// Where a tray icon on the pointer would go.
@@ -879,6 +925,8 @@ pub struct QuickCfg {
     pub all_screens: bool,
     /// Play the sound of Windows when the volume slider is let go.
     pub chime: bool,
+    /// What can be pulled out, while there is something.
+    pub drives: bool,
 }
 
 impl QuickCfg {
@@ -986,6 +1034,8 @@ pub struct Alerts {
     /// So do files that were downloaded.
     pub downloads: bool,
     pub muted: Vec<String>,
+    /// Apps whose flashing means nothing. Their notifications still count.
+    pub no_flash: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1096,7 +1146,9 @@ impl Default for General {
             clips_key: true,
             search_key: true,
             clock: Clock::Auto,
-            week_starts_monday: true,
+            week: Week::Auto,
+            calendar: Calendar::Gregorian,
+            second_calendar: Calendar::Off,
             welcomed: false,
             updates: true,
         }
@@ -1138,6 +1190,7 @@ impl Default for Bar {
             hide: Hide::Never,
             edge_glow: true,
             line: false,
+            on_alert: false,
             reserve_space: true,
             distance: 8.0,
             backing: Backing::Off,
@@ -1166,6 +1219,7 @@ impl Default for Bar {
             desktops: Desks::Dots,
             scrolling: Scrolling::Volume,
             gpu: GpuShows::Load,
+            card: String::new(),
             pins: None,
             hidden_apps: vec![],
             always_show: vec![],
@@ -1175,6 +1229,7 @@ impl Default for Bar {
             start_pins: None,
             tray_pins: vec![],
             tray_order: vec![],
+            by_tray: vec![],
             tray_hidden: vec![],
             tray_arrow: false,
         }
@@ -1183,7 +1238,13 @@ impl Default for Bar {
 impl Default for QuickCfg {
     fn default() -> Self {
         use Tile::*;
-        Self { tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility], percent: false, all_screens: false, chime: false }
+        Self {
+            tiles: vec![Network, Bluetooth, Sound, Power, Quiet, Focus, Theme, Screenshot, ColourPicker, NightLight, Cast, Accessibility],
+            percent: false,
+            all_screens: false,
+            chime: false,
+            drives: true,
+        }
     }
 }
 impl Default for Status {
@@ -1280,6 +1341,7 @@ impl Default for Alerts {
             shots: true,
             downloads: false,
             muted: vec![],
+            no_flash: vec![],
         }
     }
 }
@@ -1377,6 +1439,10 @@ impl Config {
         if t.get("bar").is_some_and(|b| b.get("right").is_none()) && c.bar.order.last() == Some(&Island::ShowDesktop) {
             c.bar.put(Island::ShowDesktop, Some(Zone::Right));
         }
+        // Up to 0.6 a week began on Monday or on Sunday, whatever Windows said.
+        if let Some(monday) = t.get("general").filter(|g| g.get("week").is_none()).and_then(|g| g.get("week_starts_monday")?.as_bool()) {
+            c.general.week = if monday { Week::Monday } else { Week::Sunday };
+        }
         c.repair();
         c
     }
@@ -1392,6 +1458,9 @@ impl Config {
         // A language this version does not have, from a newer one or a typo, follows the system.
         if crate::i18n::find(&self.general.language).is_none() {
             self.general.language = crate::i18n::AUTO.into();
+        }
+        if !Calendar::MAIN.contains(&self.general.calendar) {
+            self.general.calendar = Calendar::Gregorian;
         }
         let size = &mut self.general.size;
         *size = if size.is_finite() { size.clamp(General::SIZE_MIN, General::SIZE_MAX).round() } else { 100.0 };
@@ -1586,6 +1655,18 @@ mod tests {
     }
 
     #[test]
+    fn a_week_begins_as_before() {
+        let week = |t: &str| Config::parse(t).general.week;
+        assert_eq!([week(""), week("[general]\nweek_starts_monday = true"), week("[general]\nweek_starts_monday = false")], [Week::Auto, Week::Monday, Week::Sunday]);
+        assert_eq!(week("[general]\nweek_starts_monday = true\nweek = \"saturday\""), Week::Saturday, "what was chosen since counts");
+    }
+    #[test]
+    fn not_every_calendar_can_be_the_main_one() {
+        let of = |main: &str| Config::parse(&format!("[general]\ncalendar = \"{main}\"\nsecond_calendar = \"chinese\"")).general;
+        let read = ["persian", "chinese", "off", "maya"].map(|c| (of(c).calendar, of(c).second_calendar));
+        assert_eq!(read, [Calendar::Persian, Calendar::Gregorian, Calendar::Gregorian, Calendar::Gregorian].map(|c| (c, Calendar::Chinese)));
+    }
+    #[test]
     fn a_file_of_another_program_holds_no_settings() {
         for t in ["", "[package]\nname = \"smooth\"", "bar = 3", "[bar"] {
             assert_eq!(Config::given(t), None, "{t:?}");
@@ -1644,6 +1725,23 @@ mod tests {
         assert!(b.tray_pins == ["b"] && b.tray_hidden == ["a"]);
         b.toggle_tray_pin("a");
         assert!(b.tray_pins == ["b", "a"] && b.tray_hidden.is_empty(), "whoever pins it wants to see it");
+    }
+    #[test]
+    fn a_tray_icon_is_known_again_after_a_restart() {
+        assert_eq!(tray_key("app:chat", 1), "app:chat:1");
+        assert_eq!(tray_key("app:chat", 0xFFFF), "app:chat:65535");
+        assert_eq!(tray_key("app:synth", 0x000A_04D2), tray_key("app:synth", 0x0021_0B3C), "the handle of a window");
+        // What earlier versions have written down, with a number for every start.
+        let c = Config::parse(
+            r#"[bar]
+            tray_pins = ["app:synth:656594", "app:chat:1", "guid:00000000000000000000000000656594", "app:synth:2165564"]
+            tray_order = ["app:chat:2", "class:Some:Window:7340038"]
+            tray_hidden = ["app:synth:99999", "app:chat:2", "app:old:88888"]"#,
+        );
+        assert_eq!(c.bar.tray_pins, ["app:synth:any", "app:chat:1", "guid:00000000000000000000000000656594"]);
+        assert_eq!(c.bar.tray_order, ["app:chat:2", "class:Some:Window:any"]);
+        assert_eq!(c.bar.tray_hidden, ["app:chat:2", "app:old:any"], "what is pinned is not hidden");
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
     }
     #[test]
     fn tray_pins_keep_their_order_and_their_place_on_the_bar() {

@@ -245,7 +245,6 @@ pub struct Overlay {
     thumbs_at: Option<Instant>,
     thumbs_for: Vec<(isize, Rect)>,
     strip: Option<Strip>,
-    strip_at: Option<Instant>,
     strip_tries: u8,
     pub bar: Vec<(Island, Surface)>,
     /// What takes each of them over the edge and back.
@@ -340,7 +339,6 @@ impl Overlay {
             thumbs_at: None,
             thumbs_for: vec![],
             strip: None,
-            strip_at: None,
             strip_tries: 0,
             bar: vec![],
             carriers: vec![],
@@ -464,12 +462,12 @@ impl Overlay {
         }
         let deep = (layout::strip(st) * self.scale).round() as i32;
         self.strip.get_or_insert_with(|| Strip::new(self.show, win::STRIP)).set(&self.m, self.edge, deep);
-        self.strip_at = Some(Instant::now());
     }
     /// Reserve the strip again if Explorer dropped it from this screen's work area. As a new one, since the old one may still
     /// be on Explorer's list without counting.
     pub fn check_strip(&mut self, st: &State) {
-        if self.strip.is_none() || self.strip_at.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+        // With several screens Explorer takes seconds for all of them. A strip it has not come to yet is not lost.
+        if self.strip.is_none() || !smooth_platform::taskbar::calm(Duration::from_secs(1)) {
             return;
         }
         let deep = (layout::strip(st) * self.scale).round() as i32;
@@ -486,7 +484,6 @@ impl Overlay {
     }
     pub fn forget_strip(&mut self) {
         self.strip = None;
-        self.strip_at = None;
         self.strip_tries = 0;
     }
 
@@ -569,8 +566,7 @@ impl Overlay {
             return self.line.as_ref().map_or(Ok(()), |l| l.0.hide(time));
         }
         // The island that would turn amber is away, so the line does.
-        let alert = st.tasks_on(self.m.id).iter().any(|t| st.alert(t));
-        let color = if alert { st.pal.warn } else { st.pal.accent.alpha(0.8) };
+        let color = if st.alerts(self.m.id) { st.pal.warn } else { st.pal.accent.alpha(0.8) };
         if self.line.is_none() {
             let f = Frame::new(&self.gfx, (self.m.w as f32, self.m.h as f32), 0.0, color)?;
             self.bars.Children()?.InsertAtBottom(&f.visual)?;
@@ -720,7 +716,7 @@ impl Overlay {
             note(s.glass.pop_out(motion.popover()));
             let c = self.carriers.iter().position(|c| c.0 == i).map(|k| self.carriers.remove(k).1);
             if let (Island::Pill, Some(c)) = (i, &c) {
-                note(c.leave(self.away(st, s.rect, 0.0, 0.72), motion.sink(), Duration::ZERO, motion.popover()));
+                note(c.leave(self.away(st, s.rect, 0.0, 0.72), motion.sink(), Duration::ZERO, motion.popover(), None));
             }
             self.leaving.push((s, c));
         }
@@ -759,7 +755,8 @@ impl Overlay {
         let slots = [
             (&mut self.pop, popover, grows),
             (&mut self.sheet, sheet, if at_bar { grow } else { (0.5, 0.5) }),
-            (&mut self.menu, menu, (0.0, 0.0)),
+            // It opens to where one reads on.
+            (&mut self.menu, menu, (st.rtl as u8 as f32, 0.0)),
             (&mut self.note, card, (0.5, 0.5)),
             (&mut self.tip, tip, grow),
         ];
@@ -1178,7 +1175,7 @@ impl Overlay {
         }
         let Some(tray) = self.surface(Slot::Bar(Island::Tray)).filter(|s| s.rect.inset(-14.0, -14.0).contains(x, y)) else { return TrayDrop::Keep };
         // The gap for the one on the pointer does not count.
-        let along = |p: (f32, f32)| self.edge.turn(p).0;
+        let along = |p: (f32, f32)| self.edge.turn(p).0 * if layout::mirrored(st) { -1.0 } else { 1.0 };
         let centres = tray.page.out.spots.iter().filter_map(|p| Some((p.drag.as_ref()?, along(p.r.offset(tray.rect.x, tray.rect.y).center_point())))).filter(|p| p.0 != key);
         TrayDrop::Pin(centres.filter(|p| p.1 > along((x, y))).map(|p| p.0.clone()).next())
     }
@@ -1274,19 +1271,21 @@ impl Overlay {
             let f = far(place);
             // Gathered under the pointer, from where they spread out.
             let pull = if self.alone { 0.0 } else { ((x - place.middle()) * 0.24).clamp(-150.0, 150.0) * self.scale };
+            let near = (1.0 - f / 600.0).max(0.0);
             let _ = if on {
                 let after = motion.wave(f - first);
                 if i == Island::Apps {
                     let _ = s.page.emerge(&cx, x - place.at, after);
                 }
                 // What grows from less swings further, so the place of the pointer stands out.
-                let near = (1.0 - f / 600.0).max(0.0);
                 c.enter(self.away(st, s.rect, pull, 0.66 - 0.36 * near), motion.emerge(near), after, motion.content_out())
             } else {
                 // The furthest go first, the last one is where the pointer was.
                 let after = motion.wave((last - f) * 0.4);
                 longest = longest.max(after);
-                c.leave(self.away(st, s.rect, pull * 0.6, 0.72), motion.sink(), after, motion.sinking())
+                // Not beside something full screen, which is to have the edge at once.
+                let run_up = motion.run_up(near).filter(|_| !self.alone && !self.kept_off);
+                c.leave(self.away(st, s.rect, pull * 0.6, 0.72), motion.sink(), after, motion.sinking(), run_up)
             };
         }
         longest + motion.sinking()
@@ -1433,7 +1432,8 @@ impl Overlay {
         let time = motion.flight();
         let k = self.scale;
         let pill = self.surface(Slot::Bar(Island::Pill)).filter(|s| !time.is_zero() && self.side.shows(Island::Pill) && matches!(s.what, What::Island(_)))?.rect;
-        let to = px(views::bar::shot_place(st)?.offset(pill.x, pill.y), k);
+        let place = views::bar::shot_place(st)?;
+        let to = px(if st.rtl { place.mirror(pill.w) } else { place }.offset(pill.x, pill.y), k);
         // As large as the pointer can hold, and all of it on the screen.
         let w = (f.width * k).min(self.m.w as f32 / 3.0);
         let h = w * to.h / to.w;

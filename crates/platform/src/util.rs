@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::*;
 use windows::Win32::Devices::Display::*;
 use windows::Win32::Foundation::*;
+use windows::Win32::Globalization::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
@@ -208,9 +209,29 @@ pub fn thousand_points() -> bool {
     reg_text(HKEY_CURRENT_USER, r"Control Panel\International", "sThousand").is_some_and(|d| d == ".")
 }
 
+/// What the region settings of Windows say about something, with the changes the user made to them.
+fn region(what: u32) -> String {
+    let mut b = [0u16; 80];
+    unsafe { GetLocaleInfoEx(PCWSTR::null(), what, Some(&mut b)) };
+    text(&b)
+}
+/// The first of the ten digits Windows writes the numbers of a language with, if that is the one of the region. Arabic has
+/// others in Egypt than in Morocco.
+pub fn zero_digit(language: &str) -> Option<char> {
+    if region(LOCALE_SISO639LANGNAME) != language {
+        return None;
+    }
+    let plain = region(LOCALE_IDIGITSUBSTITUTION) == "1";
+    region(LOCALE_SNATIVEDIGITS).chars().next().map(|c| if plain { '0' } else { c })
+}
+
+/// The day a week begins with where the user is: 0 = Monday … 6 = Sunday.
+pub fn first_day() -> usize {
+    region(LOCALE_IFIRSTDAYOFWEEK).parse().unwrap_or(0)
+}
+
 /// A date the way Windows writes it on its own taskbar, with the changes the user made to that.
 pub fn short_date(d: smooth_core::date::Date) -> String {
-    use windows::Win32::Globalization::{GetDateFormatEx, DATE_SHORTDATE};
     let day = SYSTEMTIME { wYear: d.y as u16, wMonth: d.m as u16, wDay: d.d as u16, ..Default::default() };
     let mut b = [0u16; 128];
     unsafe { GetDateFormatEx(PCWSTR::null(), DATE_SHORTDATE, Some(&day), PCWSTR::null(), Some(&mut b), PCWSTR::null()) };
@@ -231,11 +252,11 @@ pub struct SystemLook {
 }
 /// The language Windows shows itself in, such as `pl-PL`. The region is set on its own there and says nothing about it.
 fn ui_language() -> String {
-    language_name(unsafe { windows::Win32::Globalization::GetUserDefaultUILanguage() })
+    language_name(unsafe { GetUserDefaultUILanguage() })
 }
 fn language_name(id: u16) -> String {
     let mut name = [0u16; 85];
-    unsafe { windows::Win32::Globalization::LCIDToLocaleName(id as u32, Some(&mut name), 0) };
+    unsafe { LCIDToLocaleName(id as u32, Some(&mut name), 0) };
     text(&name)
 }
 /// The languages of the keyboards the user can switch between.
@@ -435,11 +456,6 @@ pub fn files() -> String {
 fn by_explorer(command: &str) -> bool {
     let program = smooth_core::removal::split(command, |p| Path::new(p).is_file()).0.to_lowercase();
     program.is_empty() || program.rsplit(['\\', '/']).next() == Some("explorer.exe")
-}
-/// The full path of a program the user has installed, if it is in one of the folders for that.
-pub fn on_path(name: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path).filter(|d| d.is_absolute()).map(|d| d.join(name)).find(|p| p.is_file())
 }
 /// Show a file selected in its folder.
 pub fn reveal(path: &str) {
@@ -747,8 +763,6 @@ mod tests {
         for f in ["cmd.exe", "taskmgr.exe", "DisplaySwitch.exe", r"WindowsPowerShell\v1.0\powershell.exe"].map(super::system).into_iter().chain([super::explorer()]) {
             assert!(std::path::Path::new(&f).is_absolute() && std::path::Path::new(&f).is_file(), "{f}");
         }
-        assert_eq!(super::on_path("cmd.exe").and_then(|p| p.file_name().map(|n| n.to_os_string())), Some("cmd.exe".into()));
-        assert_eq!(super::on_path("no-such-program.exe"), None);
     }
     #[test]
     fn folders_may_belong_to_another_program() {
