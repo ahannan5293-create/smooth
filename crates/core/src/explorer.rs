@@ -24,6 +24,8 @@ pub struct DriveInfo {
     pub total_bytes: u64,
     pub free_bytes: u64,
     pub ready: bool,
+    /// `Some(true)` = SSD (no seek penalty), `Some(false)` = HDD, `None` = unknown/non-fixed.
+    pub is_ssd: Option<bool>,
 }
 
 impl DriveInfo {
@@ -41,13 +43,30 @@ impl DriveInfo {
             format!("{} ({}:)", self.label, self.letter)
         }
     }
+    pub fn media_label(&self) -> &'static str {
+        match (self.kind, self.is_ssd) {
+            (DriveKind::Fixed, Some(true)) => "SSD",
+            (DriveKind::Fixed, Some(false)) => "HDD",
+            (DriveKind::Fixed, None) => "Fixed",
+            (DriveKind::Removable, _) => "Removable",
+            (DriveKind::Network, _) => "Network",
+            (DriveKind::Optical, _) => "Optical",
+            (DriveKind::Ram, _) => "RAM",
+            (DriveKind::Unknown, _) => "Drive",
+        }
+    }
+    pub fn used_bytes(&self) -> u64 {
+        self.total_bytes.saturating_sub(self.free_bytes)
+    }
     pub fn used_fraction(&self) -> f32 {
         if self.total_bytes == 0 {
             0.0
         } else {
-            let used = self.total_bytes.saturating_sub(self.free_bytes);
-            (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+            (self.used_bytes() as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
         }
+    }
+    pub fn used_percent(&self) -> u32 {
+        (self.used_fraction() * 100.0).round() as u32
     }
 }
 
@@ -116,9 +135,44 @@ impl SortOrder {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ViewMode {
+    ExtraLarge,
+    Large,
+    Medium,
+    Small,
     #[default]
     List,
+    Details,
+    Tiles,
+    Content,
+    /// Alias preserved for compatibility; renders like Medium icon grid.
     Grid,
+}
+
+impl ViewMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::ExtraLarge => "Extra large icons",
+            ViewMode::Large => "Large icons",
+            ViewMode::Medium | ViewMode::Grid => "Medium icons",
+            ViewMode::Small => "Small icons",
+            ViewMode::List => "List",
+            ViewMode::Details => "Details",
+            ViewMode::Tiles => "Tiles",
+            ViewMode::Content => "Content",
+        }
+    }
+    pub fn is_grid(self) -> bool {
+        matches!(self, ViewMode::ExtraLarge | ViewMode::Large | ViewMode::Medium | ViewMode::Small | ViewMode::Grid)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FilesPopup {
+    New,
+    Sort,
+    View,
+    More,
+    Context { path: String, x: f32, y: f32 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +185,85 @@ pub enum ClipboardOp {
 pub struct FileClipboard {
     pub op: ClipboardOp,
     pub paths: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SearchScope {
+    /// Only entries directly inside the current folder.
+    Folder,
+    /// Current folder and all subfolders recursively.
+    #[default]
+    Subfolders,
+    /// Entire selected drive recursively.
+    Drive,
+}
+
+impl SearchScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchScope::Folder => "Folder",
+            SearchScope::Subfolders => "Subfolders",
+            SearchScope::Drive => "Drive",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            SearchScope::Folder => SearchScope::Subfolders,
+            SearchScope::Subfolders => SearchScope::Drive,
+            SearchScope::Drive => SearchScope::Folder,
+        }
+    }
+}
+
+/// Resolve the drive root (`C:\`) for a Windows path when `SearchScope::Drive` is selected.
+pub fn drive_root_of(path: &str) -> String {
+    let clean = display_path(path);
+    let bytes = clean.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        format!("{}:\\", (bytes[0] as char).to_ascii_uppercase())
+    } else {
+        clean
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ExplorerTab {
+    pub path: String,
+    pub history: History,
+}
+
+impl ExplorerTab {
+    pub fn new(path: String) -> Self {
+        let history = History::new(path.clone());
+        Self { path, history }
+    }
+    pub fn title(&self) -> String {
+        let name = file_name(&self.path);
+        if name.is_empty() {
+            if self.path.is_empty() { "New Tab".into() } else { self.path.clone() }
+        } else {
+            name
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchProgress {
+    pub dirs_scanned: usize,
+    pub access_denied: usize,
+    pub found: usize,
+    pub done: bool,
+    pub truncated: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchBatch {
+    pub req_id: u64,
+    pub query: String,
+    pub root: String,
+    pub items: Vec<FsEntry>,
+    pub progress: SearchProgress,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

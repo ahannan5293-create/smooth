@@ -130,6 +130,8 @@ pub enum Tick {
     TrayMenu,
     /// Countdown refresh while a Quick Share session is active.
     QuickShare,
+    /// Animated `.ani` cursor preview frame tick while Cursor Themes is open.
+    CursorAnim,
     /// The Start menu of Windows is there although the key is ours.
     Start,
     /// Has a program done something about the click on its message?
@@ -786,6 +788,14 @@ impl App {
                 jobs::cursor_preview(&self.link, path);
             }
         }
+        let thumb_wanted: Vec<(String, String, u64, i64)> = self.st.files.thumbs_wanted.borrow_mut().drain(..).collect();
+        for (path, ext, size, modified) in thumb_wanted {
+            let key = (path.clone(), size, modified);
+            if !self.st.files.thumbs.borrow().contains_key(&key) {
+                self.st.files.thumbs.borrow_mut().insert(key, CachedThumb::None);
+                jobs::explorer_thumb(&self.link, path, ext, size, modified);
+            }
+        }
         self.check_focus();
         self.demand();
         crate::uia::publish(self);
@@ -1203,6 +1213,13 @@ impl App {
                 }
             }
             Tick::Start => self.replace_start(),
+            Tick::CursorAnim => {
+                if self.panel() == Some(&What::Cursors) && !self.st.cursors.ani_frames.borrow().is_empty() {
+                    self.st.cursors.ani_frame_idx = self.st.cursors.ani_frame_idx.wrapping_add(1);
+                    self.dirty |= topic::VIEW | topic::ICONS;
+                    self.later(Tick::CursorAnim, 110);
+                }
+            }
             Tick::Answer => {
                 if let Some((id, _)) = self.unanswered.take().filter(|u| u.1 == wins::foreground()) {
                     self.show(&id);
@@ -1350,6 +1367,15 @@ impl App {
             }
             Ev::Call(Call::Quit) => self.quit(),
             Ev::Call(Call::Show) => self.open(What::Settings(Page::General), None, None),
+            Ev::Call(Call::Files) => {
+                let req = smooth_platform::util::data_dir().join("open_files_req.txt");
+                let dir = std::fs::read_to_string(&req).ok().map(|s| s.trim().to_string()).unwrap_or_default();
+                let _ = std::fs::remove_file(&req);
+                if !dir.is_empty() && std::path::Path::new(&dir).exists() {
+                    self.st.files.path = dir;
+                }
+                self.open(What::Files, None, None);
+            }
             Ev::Drop(h, load, at, files, text) => self.dropped(h, load, at, files, text),
             Ev::Drag(h, load, at) => self.dragged(h, load, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
@@ -2040,13 +2066,34 @@ impl App {
                 }
                 self.dirty |= topic::VIEW;
             }
-            Msg::FilesSearched(req_id, _query, results) => {
-                if req_id != st.files.search_req_id {
+            Msg::FilesSearched(batch) => {
+                if batch.req_id != st.files.search_req_id {
                     return;
                 }
-                st.files.searching = false;
-                st.files.search_results = Some(results);
+                let list = st.files.search_results.get_or_insert_with(Vec::new);
+                list.extend(batch.items);
+                let done = batch.progress.done;
+                st.files.searching = !done;
+                st.files.search_progress = Some(batch.progress);
+                if done {
+                    st.files.cancel_flag = None;
+                }
                 self.dirty |= topic::VIEW;
+            }
+            Msg::FilesThumb(path, size, modified, prev) => {
+                let cached = match prev {
+                    os::thumbs::FilePreview::Image { pixels, src_w, src_h } => {
+                        CachedThumb::Image { bmp: Bitmap::new(pixels.w, pixels.h, pixels.bgra), src_w, src_h }
+                    }
+                    os::thumbs::FilePreview::Text { snippet, truncated } => CachedThumb::Text { snippet, truncated },
+                    os::thumbs::FilePreview::None => CachedThumb::None,
+                };
+                let mut map = st.files.thumbs.borrow_mut();
+                if map.len() > 240 {
+                    map.clear();
+                }
+                map.insert((path, size, modified), cached);
+                self.dirty |= topic::VIEW | topic::ICONS;
             }
             Msg::FilesProgress(prog) => {
                 st.files.progress = Some(prog);
@@ -2088,9 +2135,16 @@ impl App {
                 st.cursors.previews.borrow_mut().remove(&path);
                 self.dirty |= topic::VIEW | topic::ICONS;
             }
-            Msg::CursorPreview(path, pixels) => {
+            Msg::CursorPreview(path, pixels, frames) => {
                 let bmp = pixels.map(|p| Bitmap::new(p.w, p.h, p.bgra));
-                st.cursors.previews.borrow_mut().insert(path, bmp);
+                st.cursors.previews.borrow_mut().insert(path.clone(), bmp);
+                if frames.len() > 1 {
+                    let converted: Vec<(Rc<Bitmap>, u32)> = frames.into_iter().map(|(p, d)| (Bitmap::new(p.w, p.h, p.bgra), d)).collect();
+                    st.cursors.ani_frames.borrow_mut().insert(path, converted);
+                    if self.panel() == Some(&What::Cursors) && !self.waiting(Tick::CursorAnim) {
+                        self.later(Tick::CursorAnim, 110);
+                    }
+                }
                 self.dirty |= topic::VIEW | topic::ICONS;
             }
             Msg::CursorResult(res, lib) => {
@@ -4129,7 +4183,18 @@ pub fn start(run: Run) -> Result<()> {
         unsafe { CreateDispatcherQueueController(DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA })? };
     // For dragging things onto the bar.
     unsafe { windows::Win32::System::Ole::OleInitialize(None)? };
-    App::new(run)?.main_loop();
+    let mut app = App::new(run)?;
+    // If launched via `smooth --files [dir]` while closed, open the integrated File Explorer immediately.
+    let req = smooth_platform::util::data_dir().join("open_files_req.txt");
+    if req.exists() {
+        let dir = std::fs::read_to_string(&req).ok().map(|s| s.trim().to_string()).unwrap_or_default();
+        let _ = std::fs::remove_file(&req);
+        if !dir.is_empty() && std::path::Path::new(&dir).exists() {
+            app.st.files.path = dir;
+        }
+        app.open(What::Files, None, None);
+    }
+    app.main_loop();
     Ok(())
 }
 

@@ -270,6 +270,20 @@ pub fn load_cursor_preview(path: &str) -> Option<Pixels> {
     load_cursor_via_gdi(path, 48)
 }
 
+/// Decode all animation frames (plus per-frame delay in ms) for an `.ani` cursor,
+/// or a single-frame vector for a static `.cur` cursor.
+pub fn load_cursor_frames(path: &str) -> Vec<(Pixels, u32)> {
+    if let Ok(bytes) = fs::read(path) {
+        if let Some(frames) = smooth_core::cursors::parse_ani_all_frames(&bytes) {
+            return frames.into_iter().map(|f| (Pixels { w: f.w, h: f.h, bgra: f.bgra }, f.delay_ms)).collect();
+        }
+        if let Some((w, h, bgra)) = parse_cur_preview(&bytes) {
+            return vec![(Pixels { w, h, bgra }, 0)];
+        }
+    }
+    load_cursor_via_gdi(path, 64).map_or_else(Vec::new, |p| vec![(p, 0)])
+}
+
 fn load_cursor_via_gdi(path: &str, size: i32) -> Option<Pixels> {
     unsafe {
         let hicon = LoadImageW(None, &HSTRING::from(path), IMAGE_CURSOR, size, size, LR_LOADFROMFILE | LR_DEFAULTSIZE).ok()?;
@@ -315,5 +329,26 @@ fn load_cursor_via_gdi(path: &str, size: i32) -> Option<Pixels> {
         let _ = ReleaseDC(None, screen);
         let _ = DestroyCursor(HCURSOR(hicon.0));
         Some(Pixels { w: size as u32, h: size as u32, bgra })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_real_windows_cur_and_ani_files() {
+        let cur = r"C:\Windows\Cursors\aero_arrow.cur";
+        if Path::new(cur).exists() {
+            let frames = load_cursor_frames(cur);
+            assert!(!frames.is_empty(), "expected static .cur frame");
+            assert!(frames[0].0.w > 0 && frames[0].0.h > 0);
+        }
+        let ani = r"C:\Windows\Cursors\aero_busy.ani";
+        if Path::new(ani).exists() {
+            let frames = load_cursor_frames(ani);
+            assert!(frames.len() >= 2, "expected multiple frames for animated .ani, got {}", frames.len());
+            assert!(frames[0].1 >= 20, "expected valid frame delay in ms, got {}", frames[0].1);
+        }
     }
 }

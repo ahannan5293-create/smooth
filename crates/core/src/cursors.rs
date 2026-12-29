@@ -396,6 +396,82 @@ pub fn parse_ani_meta(bytes: &[u8]) -> Option<AniMeta> {
     None
 }
 
+/// A single decoded cursor frame with its display duration in milliseconds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub w: u32,
+    pub h: u32,
+    pub bgra: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+/// Extract all embedded frames and display delays (in ms) from a RIFF `ACON` `.ani` file,
+/// honoring `anih`, `rate`, and `seq` chunks.
+pub fn parse_ani_all_frames(bytes: &[u8]) -> Option<Vec<DecodedFrame>> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"ACON" {
+        return None;
+    }
+    let mut default_jiffies = 6u32;
+    let mut rates: Vec<u32> = Vec::new();
+    let mut seq: Vec<u32> = Vec::new();
+    let mut raw_icons: Vec<Vec<u8>> = Vec::new();
+    collect_ani_chunks(&bytes[12..], &mut default_jiffies, &mut rates, &mut seq, &mut raw_icons);
+    if raw_icons.is_empty() {
+        return None;
+    }
+    let mut decoded: Vec<Option<(u32, u32, Vec<u8>)>> = Vec::with_capacity(raw_icons.len());
+    for ic in &raw_icons {
+        decoded.push(parse_cur_preview(ic));
+    }
+    let indices: Vec<usize> = if seq.is_empty() {
+        (0..raw_icons.len()).collect()
+    } else {
+        seq.into_iter().map(|i| i as usize).filter(|&i| i < raw_icons.len()).collect()
+    };
+    let mut frames = Vec::with_capacity(indices.len());
+    for (step, idx) in indices.into_iter().enumerate() {
+        if let Some((w, h, bgra)) = decoded[idx].clone() {
+            let jiffies = rates.get(step).copied().unwrap_or(default_jiffies).max(1);
+            // 1 jiffy = 1/60 s = 16.667 ms. Clamp to sane range [20ms, 2000ms].
+            let delay_ms = ((jiffies as f32 * 1000.0) / 60.0).round().clamp(20.0, 2000.0) as u32;
+            frames.push(DecodedFrame { w, h, bgra, delay_ms });
+        }
+    }
+    (!frames.is_empty()).then_some(frames)
+}
+
+fn collect_ani_chunks(data: &[u8], default_jiffies: &mut u32, rates: &mut Vec<u32>, seq: &mut Vec<u32>, icons: &mut Vec<Vec<u8>>) {
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let tag = &data[pos..pos + 4];
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
+        pos += 8;
+        if pos + size > data.len() {
+            break;
+        }
+        let body = &data[pos..pos + size];
+        if tag == b"anih" && body.len() >= 32 {
+            let j = u32::from_le_bytes([body[28], body[29], body[30], body[31]]);
+            if j > 0 {
+                *default_jiffies = j;
+            }
+        } else if tag == b"rate" {
+            for ch in body.chunks_exact(4) {
+                rates.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+        } else if tag == b"seq " {
+            for ch in body.chunks_exact(4) {
+                seq.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+        } else if tag == b"LIST" && body.len() >= 4 && &body[0..4] == b"fram" {
+            collect_ani_chunks(&body[4..], default_jiffies, rates, seq, icons);
+        } else if tag == b"icon" && body.len() >= 22 && icons.len() < 120 {
+            icons.push(body.to_vec());
+        }
+        pos += size + (size & 1);
+    }
+}
+
 /// Extract the first embedded `.cur`/`.ico` frame from a RIFF `ACON` `.ani` file.
 pub fn parse_ani_first_frame(bytes: &[u8]) -> Option<Vec<u8>> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"ACON" {

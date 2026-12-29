@@ -953,9 +953,149 @@ impl App {
                 self.st.files.error = None;
                 self.dirty |= topic::VIEW;
             }
+            Act::FilesOpenStandalone => {
+                // Unified architecture: no separate standalone window; refresh integrated Explorer.
+                let p = self.st.files.path.clone();
+                if !p.is_empty() {
+                    self.files_go(p, false);
+                }
+            }
+            Act::FilesPreviewZoomToggle => {
+                self.st.files.preview_zoom ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesSearchScopeCycle => {
+                self.st.files.search_scope = self.st.files.search_scope.next();
+                let q = self.st.draft(Field::FilesSearch).trim().to_string();
+                if !q.is_empty() {
+                    self.files_search(q);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesNewFileStart => {
+                self.st.files.new_folder = false;
+                self.st.files.new_file = true;
+                self.st.files.renaming = None;
+                self.st.files.delete_confirm = None;
+                self.st.drafts.insert(Field::FilesNewFile, TextBox::new("new-file.txt"));
+                self.set_field(Some(Field::FilesNewFile));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
+            Act::FilesNewFileCommit => self.submit(Field::FilesNewFile),
+            Act::FilesOpenTerminal(dir) => {
+                if let Err(e) = smooth_platform::explorer::open_in_terminal(&dir) {
+                    self.st.files.error = Some(e);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::FilesCopyName(path) => {
+                let name = smooth_core::explorer::file_name(&path);
+                self.copy(&name);
+                self.st.files.status = Some("Copied file name".into());
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesShowInParent(path) => {
+                if let Some(parent) = smooth_core::explorer::parent_path(&path) {
+                    self.files_go(parent, true);
+                    self.st.files.selected.clear();
+                    self.st.files.selected.insert(path);
+                    self.dirty |= topic::VIEW;
+                }
+            }
+            Act::FilesQuickLook => {
+                if self.st.files.properties.is_some() {
+                    self.st.files.properties = None;
+                } else if let Some(first) = self.st.files.selected_list().into_iter().next() {
+                    self.st.files.properties = Some(first);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesTabNew | Act::FilesTabSwitch(_) | Act::FilesTabClose(_) => {}
+            Act::FilesPopup(p) => {
+                self.st.files.popup = p;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesShare(p) => {
+                self.st.files.popup = None;
+                jobs::explorer_share(&self.link, p);
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesOpenWith(p) => {
+                self.st.files.popup = None;
+                smooth_platform::explorer::open_with(&p);
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesCompressZip(paths) => {
+                self.st.files.popup = None;
+                if !paths.is_empty() {
+                    let dir = self.st.files.path.clone();
+                    self.st.files.status = Some("Compressing to ZIP…".into());
+                    jobs::explorer_zip(&self.link, paths, dir);
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesToggleFavorite(p) => {
+                self.st.files.popup = None;
+                if let Some(pos) = self.st.files.favorites.iter().position(|x| x.eq_ignore_ascii_case(&p)) {
+                    self.st.files.favorites.remove(pos);
+                    self.st.files.status = Some("Removed from Favorites".into());
+                } else {
+                    self.st.files.favorites.push(p);
+                    self.st.files.status = Some("Added to Favorites".into());
+                }
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesInvertSelection => {
+                self.st.files.popup = None;
+                let vis = self.st.files.visible(self.st.draft(Field::FilesSearch));
+                let entries = self.st.files.active_entries();
+                let mut next = std::collections::HashSet::new();
+                for i in vis {
+                    if let Some(e) = entries.get(i) {
+                        if !self.st.files.selected.contains(&e.path) {
+                            next.insert(e.path.clone());
+                        }
+                    }
+                }
+                self.st.files.selected = next;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesSortOrder(o) => {
+                self.st.files.sort_order = o;
+                self.st.files.popup = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesSortReset => {
+                self.st.files.sort_key = smooth_core::explorer::SortKey::Name;
+                self.st.files.sort_order = smooth_core::explorer::SortOrder::Asc;
+                self.st.files.popup = None;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesToggleExtensions => {
+                self.st.files.show_extensions ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesToggleCompact => {
+                self.st.files.compact_view ^= true;
+                self.dirty |= topic::VIEW;
+            }
+            Act::FilesNewTemplate(name) => {
+                self.st.files.popup = None;
+                self.st.files.new_folder = false;
+                self.st.files.new_file = true;
+                self.st.files.renaming = None;
+                self.st.files.delete_confirm = None;
+                self.st.drafts.insert(Field::FilesNewFile, TextBox::new(&name));
+                self.set_field(Some(Field::FilesNewFile));
+                self.dirty |= topic::VIEW | topic::EDIT;
+            }
             // Cursor Theme Manager actions.
             Act::CursorImportFiles => jobs::cursor_import_files(&self.link),
             Act::CursorImportFolder => jobs::cursor_import_folder(&self.link),
+            Act::CursorSelectRole(role) => {
+                self.st.cursors.selected_role = Some(role);
+                self.dirty |= topic::VIEW;
+            }
             Act::CursorAssignFile(role) => jobs::cursor_pick_role(&self.link, role),
             Act::CursorClearRole(role) => {
                 self.st.cursors.draft_roles.remove(&role);
@@ -1334,6 +1474,15 @@ impl App {
                     self.dirty |= topic::VIEW;
                 }
             }
+            Field::FilesNewFile => {
+                if !text.is_empty() {
+                    let dir = self.st.files.path.clone();
+                    self.st.files.new_file = false;
+                    self.set_field(None);
+                    jobs::explorer_mkfile(&self.link, dir, text);
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Field::FilesRename => {
                 if let Some(target) = self.st.files.renaming.take() {
                     self.set_field(None);
@@ -1391,10 +1540,18 @@ impl App {
         }
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.st.files.cancel_flag = Some(cancel.clone());
+        self.st.files.search_results = Some(Vec::new());
+        self.st.files.search_progress = Some(smooth_core::explorer::SearchProgress::default());
+        self.st.files.search_root = self.st.files.path.clone();
         self.st.files.searching = true;
         self.st.files.search_req_id = self.st.files.search_req_id.wrapping_add(1);
         let id = self.st.files.search_req_id;
-        jobs::explorer_search(&self.link, id, self.st.files.path.clone(), query, cancel);
+        let scope = self.st.files.search_scope;
+        self.st.files.search_root = match scope {
+            smooth_core::explorer::SearchScope::Drive => smooth_core::explorer::drive_root_of(&self.st.files.path),
+            _ => self.st.files.path.clone(),
+        };
+        jobs::explorer_search_scoped(&self.link, id, self.st.files.path.clone(), query, scope, cancel);
         self.dirty |= topic::VIEW;
     }
 

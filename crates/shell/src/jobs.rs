@@ -139,14 +139,15 @@ pub enum Msg {
     // File Explorer.
     FilesDrives(Vec<smooth_core::explorer::DriveInfo>, Vec<smooth_core::explorer::Shortcut>),
     FilesListed(u64, String, Result<Vec<smooth_core::explorer::FsEntry>, String>),
-    FilesSearched(u64, String, Vec<smooth_core::explorer::FsEntry>),
+    FilesSearched(smooth_core::explorer::SearchBatch),
+    FilesThumb(String, u64, i64, os::thumbs::FilePreview),
     FilesProgress(smooth_core::explorer::OpProgress),
     FilesOpDone(Result<String, String>, bool),
     // Cursor Themes.
     CursorLibrary(smooth_core::cursors::CursorLibrary),
     CursorImported(Vec<String>),
     CursorRolePicked(smooth_core::cursors::CursorRole, String),
-    CursorPreview(String, Option<Pixels>),
+    CursorPreview(String, Option<Pixels>, Vec<(Pixels, u32)>),
     CursorResult(Result<String, String>, Option<smooth_core::cursors::CursorLibrary>),
 }
 
@@ -855,8 +856,53 @@ pub fn explorer_list(link: &Link, req_id: u64, path: String) {
 }
 
 pub fn explorer_search(link: &Link, req_id: u64, root: String, query: String, cancel: Arc<AtomicBool>) {
-    let post = link.post(|(id, q, res)| Msg::FilesSearched(id, q, res));
+    let post = link.post(Msg::FilesSearched);
     os::explorer::search_async(req_id, root, query, cancel, post);
+}
+
+pub fn explorer_search_scoped(
+    link: &Link,
+    req_id: u64,
+    root: String,
+    query: String,
+    scope: smooth_core::explorer::SearchScope,
+    cancel: Arc<AtomicBool>,
+) {
+    let post = link.post(Msg::FilesSearched);
+    os::explorer::search_async_scoped(req_id, root, query, scope, cancel, post);
+}
+
+pub fn explorer_mkfile(link: &Link, dir: String, name: String) {
+    let link = link.clone();
+    thread("explorer-mkfile", move || {
+        let res = os::explorer::create_file(&dir, &name).map(|p| format!("Created {}", smooth_core::explorer::file_name(&p)));
+        link.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+pub fn explorer_zip(link: &Link, paths: Vec<String>, dest_dir: String) {
+    let link = link.clone();
+    thread("explorer-zip", move || {
+        let res = os::explorer::compress_to_zip(&paths, &dest_dir).map(|p| format!("Created {}", smooth_core::explorer::file_name(&p)));
+        link.send(Msg::FilesOpDone(res, true));
+    });
+}
+
+pub fn explorer_share(link: &Link, path: String) {
+    let link = link.clone();
+    thread("explorer-share", move || {
+        if let Err(e) = os::explorer::share_item(&path) {
+            link.send(Msg::FilesOpDone(Err(e), false));
+        }
+    });
+}
+
+pub fn explorer_thumb(link: &Link, path: String, ext: String, size: u64, modified: i64) {
+    let link = link.clone();
+    thread("explorer-thumb", move || {
+        let prev = os::thumbs::load_thumbnail(&path, &ext, 256);
+        link.send(Msg::FilesThumb(path, size, modified, prev));
+    });
 }
 
 pub fn explorer_mkdir(link: &Link, dir: String, name: String) {
@@ -956,8 +1002,9 @@ pub fn cursor_pick_role(link: &Link, role: smooth_core::cursors::CursorRole) {
 pub fn cursor_preview(link: &Link, path: String) {
     let link = link.clone();
     thread("cursor-preview", move || {
-        let px = os::cursors::load_cursor_preview(&path);
-        link.send(Msg::CursorPreview(path, px));
+        let frames = os::cursors::load_cursor_frames(&path);
+        let first = frames.first().map(|(p, _)| p.clone()).or_else(|| os::cursors::load_cursor_preview(&path));
+        link.send(Msg::CursorPreview(path, first, frames));
     });
 }
 

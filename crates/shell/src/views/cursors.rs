@@ -1,18 +1,19 @@
 //! Windows Mouse Cursor Theme Manager view, styled with Smooth's glass design system.
+//! Includes live animated `.ani` previewing and an enlarged preview card for the selected role.
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::cursors::CursorRole;
 use smooth_core::i18n::tr;
 use smooth_core::rect;
 
-pub const W: f32 = 960.0;
-pub const H: f32 = 640.0;
-const NAV: f32 = 232.0;
+pub const W: f32 = 980.0;
+pub const H: f32 = 660.0;
+const NAV: f32 = 236.0;
 const ROLE_COLS: usize = 2;
 const ROLE_H: f32 = 76.0;
 
 pub fn size(_st: &State, ctx: Ctx) -> (f32, f32) {
-    (W.min((ctx.w - 28.0).max(480.0)), H.min((ctx.h - 86.0).max(360.0)))
+    (W.min((ctx.w - 28.0).max(520.0)), H.min((ctx.h - 86.0).max(380.0)))
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -32,7 +33,6 @@ pub fn draw(ui: &mut Ui) {
     ui.button(nav.cut_top(34.0), Some(g::ADD), "New theme", Kind::Normal, Act::CursorNewDraft);
     nav.cut_top(12.0);
 
-    // Bottom of sidebar: restore Windows default cursors.
     let restore = nav.cut_bottom(34.0);
     ui.button(restore, Some(g::RESTART), "Restore defaults", Kind::Normal, Act::CursorRestoreDefaults);
     nav.cut_bottom(8.0);
@@ -113,26 +113,57 @@ pub fn draw(ui: &mut Ui) {
         main.cut_top(8.0);
     }
 
-    // Theme metadata & action card.
-    let mut meta = main.cut_top(86.0);
-    ui.card(meta);
-    meta = meta.inset(14.0, 12.0);
+    // Theme metadata + Selected Role Enlarged Animated Preview side-by-side.
+    let mut top_row = main.cut_top(96.0);
+    let mut spotlight = top_row.cut_right(252.0);
+    top_row.cut_right(10.0);
+
+    ui.card(spotlight);
+    spotlight = spotlight.inset(12.0, 10.0);
+    let sel_role = cs.selected_role.unwrap_or(CursorRole::Arrow);
+    let big_box = spotlight.cut_left(74.0).center(72.0, 72.0);
+    ui.p.fill(big_box, 12.0, c.well);
+    ui.p.stroke(big_box, 12.0, 1.0, c.line);
+    spotlight.cut_left(10.0);
+    if let Some(path) = cs.draft_roles.get(&sel_role) {
+        if let Some(bmp) = cs.preview(path) {
+            ui.p.image_fit(&bmp, big_box.inset(8.0, 8.0), 1.0);
+        } else {
+            ui.p.icon(g::PICKER, big_box, 24.0, c.accent);
+        }
+        ui.text(sel_role.label(), spotlight.cut_top(20.0), 12.5, 600, c.text);
+        ui.text(&smooth_core::explorer::file_name(path), spotlight.cut_top(16.0), 10.5, 400, c.dim);
+        let meta = if let Some((count, avg_ms)) = cs.frame_info(path) {
+            if count > 1 { format!("Animated · {count} frames ({avg_ms} ms)") } else { "Static cursor (.cur)".into() }
+        } else {
+            "Preview loaded".into()
+        };
+        ui.text(&meta, spotlight, 10.5, 600, c.accent);
+    } else {
+        ui.p.icon(g::PICKER, big_box, 22.0, c.faint);
+        ui.text(sel_role.label(), spotlight.cut_top(20.0), 12.5, 600, c.text);
+        ui.text("Unassigned", spotlight.cut_top(16.0), 11.0, 400, c.faint);
+        ui.text("Uses Windows default", spotlight, 10.0, 400, c.faint);
+    }
+
+    ui.card(top_row);
+    let mut meta = top_row.inset(14.0, 12.0);
     let mut fields = meta.cut_top(32.0);
-    let name_w = (fields.w * 0.42).max(160.0);
+    let name_w = (fields.w * 0.44).max(140.0);
     ui.field(fields.cut_left(name_w), Field::CursorName, "Theme name", None, 12.5);
     fields.cut_left(10.0);
     ui.field(fields, Field::CursorDesc, "Description (optional)", None, 12.5);
-    meta.cut_top(8.0);
+    meta.cut_top(10.0);
 
     let mut acts = meta;
     ui.button(acts.cut_right(112.0), Some(g::CHECK), "Apply theme", Kind::Primary, Act::CursorApplyCurrent);
     acts.cut_right(8.0);
-    ui.button(acts.cut_right(96.0), None, "Save theme", Kind::Normal, Act::CursorSaveTheme);
+    ui.button(acts.cut_right(94.0), None, "Save theme", Kind::Normal, Act::CursorSaveTheme);
     if let Some(id) = &cs.editing_id {
         acts.cut_right(8.0);
-        ui.button(acts.cut_right(86.0), None, "Duplicate", Kind::Normal, Act::CursorDuplicateTheme(id.clone()));
+        ui.button(acts.cut_right(82.0), None, "Duplicate", Kind::Normal, Act::CursorDuplicateTheme(id.clone()));
         acts.cut_right(8.0);
-        ui.button(acts.cut_right(72.0), Some(g::DELETE), tr("Delete"), Kind::Normal, Act::CursorDeleteAsk(id.clone()));
+        ui.button(acts.cut_right(70.0), Some(g::DELETE), tr("Delete"), Kind::Normal, Act::CursorDeleteAsk(id.clone()));
     }
     if cs.busy {
         ui.text("Working…", acts, 12.0, 400, c.accent);
@@ -147,15 +178,20 @@ pub fn body(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let cs = &st.cursors;
     let mut a = ui.p.area();
+    let sel_role = cs.selected_role.unwrap_or(CursorRole::Arrow);
 
     for chunk in CursorRole::ALL.chunks(ROLE_COLS) {
         let row = a.cut_top(ROLE_H);
         for (&role, cell) in chunk.iter().zip(row.columns(ROLE_COLS, 10.0)) {
             let r = cell.inset(0.0, 4.0);
+            let is_sel = role == sel_role;
             ui.card(r);
+            if is_sel {
+                ui.p.stroke(r, 14.0, 1.2, c.accent.alpha(0.75));
+            }
+            ui.spot(r, role.label(), 14.0, Act::CursorSelectRole(role)).glow = None;
             let mut q = r.inset(10.0, 8.0);
 
-            // Preview box with checkerboard-inspired subtle well.
             let pbox = q.cut_left(50.0).center(48.0, 48.0);
             ui.p.fill(pbox, 10.0, c.well);
             ui.p.stroke(pbox, 10.0, 1.0, c.line);
@@ -172,7 +208,6 @@ pub fn body(ui: &mut Ui) {
             }
 
             q.cut_left(10.0);
-            // Right actions: Assign + optional Clear.
             let mut btns = q.cut_right(if assigned.is_some() { 94.0 } else { 64.0 });
             if assigned.is_some() {
                 ui.icon_button(btns.cut_right(26.0).center(26.0, 26.0), g::CLOSE, "Clear role", Act::CursorClearRole(role));
@@ -181,13 +216,16 @@ pub fn body(ui: &mut Ui) {
             ui.button(btns.center(btns.w, 28.0), None, "Choose", Kind::Normal, Act::CursorAssignFile(role));
             q.cut_right(6.0);
 
-            // Text info.
             let mut top_l = q.cut_top(22.0);
             if let Some(path) = assigned {
                 let is_ani = path.to_ascii_lowercase().ends_with(".ani");
                 let badge = top_l.cut_right(34.0).center(32.0, 16.0);
                 ui.p.fill(badge, 6.0, if is_ani { c.accent.alpha(0.22) } else { c.track });
                 ui.center(if is_ani { "ANI" } else { "CUR" }, badge, 9.0, 600, if is_ani { c.accent } else { c.dim });
+            } else {
+                let badge = top_l.cut_right(50.0).center(48.0, 16.0);
+                ui.p.fill(badge, 6.0, c.track.alpha(0.7));
+                ui.center("DEFAULT", badge, 8.5, 600, c.faint);
             }
             ui.text(role.label(), top_l, 12.5, 600, c.text);
             let sub = assigned.map(|p| smooth_core::explorer::file_name(p)).unwrap_or_else(|| "Unassigned (Windows default)".into());

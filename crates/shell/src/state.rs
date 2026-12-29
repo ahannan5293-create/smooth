@@ -197,6 +197,8 @@ pub enum Field {
     FilesRename,
     /// File Explorer new folder name.
     FilesNewFolder,
+    /// File Explorer new blank file name.
+    FilesNewFile,
     /// Cursor theme name.
     CursorName,
     /// Cursor theme description.
@@ -460,9 +462,33 @@ pub enum Act {
     FilesSearchClear,
     FilesEditPath,
     FilesDismissError,
+    FilesOpenStandalone,
+    FilesPreviewZoomToggle,
+    FilesSearchScopeCycle,
+    FilesNewFileStart,
+    FilesNewFileCommit,
+    FilesOpenTerminal(String),
+    FilesCopyName(String),
+    FilesShowInParent(String),
+    FilesQuickLook,
+    FilesTabNew,
+    FilesTabSwitch(usize),
+    FilesTabClose(usize),
+    FilesPopup(Option<smooth_core::explorer::FilesPopup>),
+    FilesShare(String),
+    FilesOpenWith(String),
+    FilesCompressZip(Vec<String>),
+    FilesToggleFavorite(String),
+    FilesInvertSelection,
+    FilesSortOrder(smooth_core::explorer::SortOrder),
+    FilesSortReset,
+    FilesToggleExtensions,
+    FilesToggleCompact,
+    FilesNewTemplate(String),
     // Cursor Theme Manager actions.
     CursorImportFiles,
     CursorImportFolder,
+    CursorSelectRole(smooth_core::cursors::CursorRole),
     CursorAssignFile(smooth_core::cursors::CursorRole),
     CursorClearRole(smooth_core::cursors::CursorRole),
     CursorSelectTheme(String),
@@ -694,6 +720,24 @@ impl QuickShareState {
     }
 }
 
+/// Cached preview/thumbnail result for a file entry.
+#[derive(Clone)]
+pub enum CachedThumb {
+    Image { bmp: Rc<Bitmap>, src_w: u32, src_h: u32 },
+    Text { snippet: String, truncated: bool },
+    None,
+}
+
+impl std::fmt::Debug for CachedThumb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CachedThumb::Image { src_w, src_h, .. } => f.debug_struct("Image").field("src_w", src_w).field("src_h", src_h).finish(),
+            CachedThumb::Text { snippet, truncated } => f.debug_struct("Text").field("len", &snippet.len()).field("truncated", truncated).finish(),
+            CachedThumb::None => write!(f, "None"),
+        }
+    }
+}
+
 /// UI state for the native Smooth File Explorer.
 #[derive(Clone, Debug, Default)]
 pub struct ExplorerState {
@@ -703,10 +747,19 @@ pub struct ExplorerState {
     pub path: String,
     pub entries: Vec<smooth_core::explorer::FsEntry>,
     pub search_results: Option<Vec<smooth_core::explorer::FsEntry>>,
+    pub search_progress: Option<smooth_core::explorer::SearchProgress>,
+    pub search_root: String,
+    pub search_scope: smooth_core::explorer::SearchScope,
+    pub tabs: Vec<smooth_core::explorer::ExplorerTab>,
+    pub active_tab: usize,
     pub sort_key: smooth_core::explorer::SortKey,
     pub sort_order: smooth_core::explorer::SortOrder,
     pub view: smooth_core::explorer::ViewMode,
     pub show_hidden: bool,
+    pub show_extensions: bool,
+    pub compact_view: bool,
+    pub popup: Option<smooth_core::explorer::FilesPopup>,
+    pub favorites: Vec<String>,
     pub selected: HashSet<String>,
     pub anchor: Option<String>,
     pub clipboard: Option<smooth_core::explorer::FileClipboard>,
@@ -714,9 +767,13 @@ pub struct ExplorerState {
     pub searching: bool,
     pub editing_path: bool,
     pub new_folder: bool,
+    pub new_file: bool,
     pub renaming: Option<String>,
     pub delete_confirm: Option<Vec<String>>,
     pub properties: Option<String>,
+    pub preview_zoom: bool,
+    pub thumbs: RefCell<HashMap<(String, u64, i64), CachedThumb>>,
+    pub thumbs_wanted: RefCell<Vec<(String, String, u64, i64)>>,
     pub progress: Option<smooth_core::explorer::OpProgress>,
     pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub error: Option<String>,
@@ -730,7 +787,6 @@ impl ExplorerState {
         self.search_results.as_deref().unwrap_or(&self.entries)
     }
     pub fn visible(&self, query: &str) -> Vec<usize> {
-        // When deep search results are loaded, don't filter them out further by an empty/matching substring.
         let filter = if self.search_results.is_some() { "" } else { query };
         smooth_core::explorer::visible_indices(self.active_entries(), self.sort_key, self.sort_order, self.show_hidden, filter)
     }
@@ -739,6 +795,26 @@ impl ExplorerState {
     }
     pub fn entry(&self, path: &str) -> Option<&smooth_core::explorer::FsEntry> {
         self.active_entries().iter().find(|e| e.path == path).or_else(|| self.entries.iter().find(|e| e.path == path))
+    }
+    /// Fetch a cached thumbnail (keyed by path + size + mtime) or enqueue background loading.
+    pub fn thumb(&self, e: &smooth_core::explorer::FsEntry) -> Option<CachedThumb> {
+        if e.kind == smooth_core::explorer::EntryKind::Folder {
+            return None;
+        }
+        let key = (e.path.clone(), e.size, e.modified);
+        if let Some(hit) = self.thumbs.borrow().get(&key) {
+            return Some(hit.clone());
+        }
+        if smooth_platform::thumbs::is_image_ext(&e.ext)
+            || smooth_platform::thumbs::is_shell_thumb_ext(&e.ext)
+            || smooth_platform::thumbs::is_text_ext(&e.ext)
+        {
+            let mut w = self.thumbs_wanted.borrow_mut();
+            if w.len() < 48 && !w.iter().any(|x| x.0 == e.path) {
+                w.push((e.path.clone(), e.ext.clone(), e.size, e.modified));
+            }
+        }
+        None
     }
 }
 
@@ -750,9 +826,14 @@ pub struct CursorState {
     pub editing_id: Option<String>,
     /// Role -> absolute path to `.cur`/`.ani` file currently staged in the editor.
     pub draft_roles: BTreeMap<smooth_core::cursors::CursorRole, String>,
+    /// Currently selected role for the large animated preview panel.
+    pub selected_role: Option<smooth_core::cursors::CursorRole>,
     /// Cached decoded cursor preview bitmaps keyed by file path.
     pub previews: RefCell<HashMap<String, Option<Rc<Bitmap>>>>,
     pub previews_wanted: RefCell<HashSet<String>>,
+    /// Full frame sequence `(bitmap, delay_ms)` for animated `.ani` previewing.
+    pub ani_frames: RefCell<HashMap<String, Vec<(Rc<Bitmap>, u32)>>>,
+    pub ani_frame_idx: usize,
     /// Number of roles automatically matched in the last import.
     pub auto_matched: usize,
     pub delete_confirm: Option<String>,
@@ -763,6 +844,12 @@ pub struct CursorState {
 
 impl CursorState {
     pub fn preview(&self, path: &str) -> Option<Rc<Bitmap>> {
+        if let Some(frames) = self.ani_frames.borrow().get(path) {
+            if !frames.is_empty() {
+                let idx = self.ani_frame_idx % frames.len();
+                return Some(frames[idx].0.clone());
+            }
+        }
         let map = self.previews.borrow();
         match map.get(path) {
             Some(v) => v.clone(),
@@ -771,6 +858,15 @@ impl CursorState {
                 None
             }
         }
+    }
+    pub fn frame_info(&self, path: &str) -> Option<(usize, u32)> {
+        let map = self.ani_frames.borrow();
+        let frames = map.get(path)?;
+        if frames.is_empty() {
+            return None;
+        }
+        let avg_ms = frames.iter().map(|(_, d)| *d).sum::<u32>() / frames.len() as u32;
+        Some((frames.len(), avg_ms))
     }
 }
 /// Start, end, title, place, number of an own event, address of its video call.

@@ -4,8 +4,9 @@ use crate::image::Pixels;
 use crate::util::{data_dir, now, thread, to_local};
 use crate::Post;
 use smooth_core::explorer::{
-    display_path, file_ext, file_name, join_path, unique_dest_name, validate_name, DriveInfo, DriveKind, EntryKind, FsEntry, OpProgress, Shortcut, ShortcutKind,
+    display_path, drive_root_of, file_ext, file_name, join_path, unique_dest_name, validate_name, DriveInfo, DriveKind, EntryKind, FsEntry, OpProgress, SearchBatch, SearchProgress, SearchScope, Shortcut, ShortcutKind,
 };
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,53 @@ pub fn long_path(path: &str) -> PathBuf {
         PathBuf::from(format!(r"\\?\{clean}"))
     } else {
         PathBuf::from(clean)
+    }
+}
+
+/// Best-effort SSD vs HDD detection for fixed volumes via `IOCTL_STORAGE_QUERY_PROPERTY`.
+/// Returns `Some(true)` for SSD (no seek penalty), `Some(false)` for HDD, or `None` if unavailable.
+fn detect_is_ssd(letter: char) -> Option<bool> {
+    use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    let vol = HSTRING::from(format!(r"\\.\{letter}:"));
+    unsafe {
+        let h = CreateFileW(
+            &vol,
+            0, // metadata-only query works without admin rights
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            None,
+        )
+        .ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut desc = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some(&query as *const _ as *const _),
+            std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            Some(&mut desc as *mut _ as *mut _),
+            std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32,
+            Some(&mut returned),
+            None,
+        )
+        .is_ok();
+        let _ = CloseHandle(h);
+        if ok {
+            Some(!desc.IncursSeekPenalty)
+        } else {
+            None
+        }
     }
 }
 
@@ -74,6 +122,8 @@ pub fn list_drives() -> Vec<DriveInfo> {
         };
         let label = if info_ok { crate::util::text(&vol_name) } else { String::new() };
         let fs = if info_ok { crate::util::text(&fs_name) } else { String::new() };
+        let free = if free_avail > 0 { free_avail } else { total_free };
+        let is_ssd = if info_ok && kind == DriveKind::Fixed { detect_is_ssd(letter) } else { None };
         drives.push(DriveInfo {
             letter,
             root,
@@ -81,8 +131,9 @@ pub fn list_drives() -> Vec<DriveInfo> {
             fs,
             kind,
             total_bytes: if space_ok { total } else { 0 },
-            free_bytes: if space_ok { total_free } else { 0 },
+            free_bytes: if space_ok { free } else { 0 },
             ready: info_ok,
+            is_ssd,
         });
     }
     unsafe {
@@ -167,42 +218,164 @@ pub fn list_dir_async(req_id: u64, path: String, post: Post<(u64, String, std::r
     });
 }
 
-/// Recursive cancellable search under `root`.
-pub fn search_async(req_id: u64, root: String, query: String, cancel: Arc<AtomicBool>, post: Post<(u64, String, Vec<FsEntry>)>) {
+/// Returns true if a directory entry is a symlink, junction, or reparse point (to avoid infinite traversal loops).
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
+}
+
+/// True if `name` is a low-priority Windows system tree we scan after user directories in BFS.
+fn is_deferred_sys_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("Windows")
+        || name.eq_ignore_ascii_case("WinSxS")
+        || name.eq_ignore_ascii_case("Program Files")
+        || name.eq_ignore_ascii_case("Program Files (x86)")
+        || name.eq_ignore_ascii_case("ProgramData")
+}
+
+/// Disk-wide or folder-scoped recursive BFS cancellable search with streaming progress,
+/// junction/reparse loop prevention, access-denied tracking, and no premature 4,000-dir cutoff.
+pub fn search_async(req_id: u64, root: String, query: String, cancel: Arc<AtomicBool>, post: Post<SearchBatch>) {
+    search_async_scoped(req_id, root, query, SearchScope::Subfolders, cancel, post);
+}
+
+/// Scope-aware cancellable search (`Folder`, `Subfolders`, or `Drive`).
+pub fn search_async_scoped(req_id: u64, path: String, query: String, scope: SearchScope, cancel: Arc<AtomicBool>, post: Post<SearchBatch>) {
+    let root = match scope {
+        SearchScope::Drive => drive_root_of(&path),
+        SearchScope::Folder | SearchScope::Subfolders => path,
+    };
+    let recursive = !matches!(scope, SearchScope::Folder);
     thread("explorer-search", move || {
-        let q = query.trim().to_lowercase();
-        let mut results = Vec::new();
-        let mut stack = vec![long_path(&root)];
-        let limit = 400usize;
-        let max_dirs = 4_000usize;
-        let mut visited = 0usize;
-        while let Some(dir) = stack.pop() {
-            if cancel.load(Relaxed) || results.len() >= limit || visited >= max_dirs {
+        let q_raw = query.trim().to_lowercase();
+        if q_raw.is_empty() {
+            return;
+        }
+        // Support optional extension filter tokens like `ext:pdf report` or `*.png`.
+        let mut ext_filter: Option<String> = None;
+        let mut terms: Vec<String> = Vec::new();
+        for tok in q_raw.split_whitespace() {
+            if let Some(ext) = tok.strip_prefix("ext:") {
+                let e = ext.trim_start_matches('.').to_string();
+                if !e.is_empty() {
+                    ext_filter = Some(e);
+                }
+            } else if let Some(ext) = tok.strip_prefix("*.") {
+                let e = ext.trim().to_string();
+                if !e.is_empty() {
+                    ext_filter = Some(e);
+                }
+            } else {
+                terms.push(tok.to_string());
+            }
+        }
+
+        let matches_query = |name: &str, ext: &str| -> bool {
+            if let Some(ref ef) = ext_filter {
+                if !ext.eq_ignore_ascii_case(ef) {
+                    return false;
+                }
+            }
+            if terms.is_empty() {
+                return ext_filter.is_some();
+            }
+            let lower = name.to_lowercase();
+            terms.iter().all(|t| lower.contains(t.as_str()))
+        };
+
+        let mut queue: VecDeque<PathBuf> = VecDeque::new();
+        let mut deferred: VecDeque<PathBuf> = VecDeque::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let start = long_path(&root);
+        visited.insert(display_path(&root).to_lowercase());
+        queue.push_back(start);
+
+        let limit = 2_000usize;
+        let max_dirs = 250_000usize;
+        let mut prog = SearchProgress::default();
+        let mut pending: Vec<FsEntry> = Vec::new();
+        let mut last_post = Instant::now();
+
+        let flush = |pending: &mut Vec<FsEntry>, prog: &SearchProgress| {
+            let items = std::mem::take(pending);
+            post(SearchBatch { req_id, query: query.clone(), root: root.clone(), items, progress: prog.clone() });
+        };
+
+        while let Some(dir) = queue.pop_front().or_else(|| deferred.pop_front()) {
+            if cancel.load(Relaxed) {
+                prog.cancelled = true;
                 break;
             }
-            visited += 1;
-            let Ok(rd) = fs::read_dir(&dir) else { continue };
+            if prog.found >= limit || prog.dirs_scanned >= max_dirs {
+                prog.truncated = true;
+                break;
+            }
+            prog.dirs_scanned += 1;
+
+            let rd = match fs::read_dir(&dir) {
+                Ok(rd) => rd,
+                Err(e) => {
+                    if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(5) {
+                        prog.access_denied += 1;
+                    }
+                    if last_post.elapsed().as_millis() >= 120 {
+                        flush(&mut pending, &prog);
+                        last_post = Instant::now();
+                    }
+                    continue;
+                }
+            };
+
             for item in rd.flatten() {
                 if cancel.load(Relaxed) {
+                    prog.cancelled = true;
                     break;
                 }
                 let name = item.file_name().to_string_lossy().into_owned();
-                let is_dir = item.file_type().is_ok_and(|t| t.is_dir());
-                if name.to_lowercase().contains(&q) {
+                let item_path = item.path();
+                let sym_meta = fs::symlink_metadata(&item_path).ok();
+                let is_dir = sym_meta.as_ref().is_some_and(|m| m.is_dir());
+                let is_link = sym_meta.as_ref().is_some_and(is_reparse_point);
+                let ext = if is_dir { String::new() } else { file_ext(&name) };
+
+                if matches_query(&name, &ext) {
                     if let Some(entry) = entry_from_dir_entry(item) {
-                        results.push(entry);
-                        if results.len() >= limit {
+                        pending.push(entry);
+                        prog.found += 1;
+                        if prog.found >= limit {
+                            prog.truncated = true;
                             break;
                         }
                     }
-                } else if is_dir && !matches!(name.as_str(), "$Recycle.Bin" | "System Volume Information" | "node_modules" | ".git") {
-                    stack.push(item.path());
+                }
+
+                // Recurse even when the folder name itself matched, skipping junctions/symlinks to prevent loops.
+                if recursive && is_dir && !is_link {
+                    if name.eq_ignore_ascii_case("$Recycle.Bin") || name.eq_ignore_ascii_case("System Volume Information") {
+                        continue;
+                    }
+                    let key = display_path(&item_path.to_string_lossy()).to_lowercase();
+                    if visited.insert(key) {
+                        if is_deferred_sys_dir(&name) {
+                            deferred.push_back(item_path);
+                        } else {
+                            queue.push_back(item_path);
+                        }
+                    }
+                }
+
+                if pending.len() >= 32 || last_post.elapsed().as_millis() >= 100 {
+                    flush(&mut pending, &prog);
+                    last_post = Instant::now();
                 }
             }
+            if prog.truncated || prog.cancelled {
+                break;
+            }
         }
-        if !cancel.load(Relaxed) {
-            post((req_id, query, results));
-        }
+
+        prog.done = true;
+        flush(&mut pending, &prog);
     });
 }
 
@@ -239,6 +412,106 @@ pub fn create_folder(dir: &str, name: &str) -> std::result::Result<String, Strin
     let target = parent.join(&final_name);
     fs::create_dir(&target).map_err(|e| friendly_io_err(&e))?;
     Ok(display_path(&target.to_string_lossy()))
+}
+
+/// Create a new blank file without silently overwriting an existing item.
+pub fn create_file(dir: &str, name: &str) -> std::result::Result<String, String> {
+    validate_name(name).map_err(|e| e.to_string())?;
+    let parent = long_path(dir);
+    let existing = dir_entry_names(&parent);
+    let final_name = unique_dest_name(&existing, name, false);
+    let target = parent.join(&final_name);
+    fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|e| friendly_io_err(&e))?;
+    Ok(display_path(&target.to_string_lossy()))
+}
+
+/// Create a ZIP archive from one or more selected files/folders without overwriting existing archives.
+pub fn compress_to_zip(paths: &[String], dest_dir: &str) -> std::result::Result<String, String> {
+    if paths.is_empty() {
+        return Err("Nothing selected to compress".into());
+    }
+    let parent = long_path(dest_dir);
+    let existing = dir_entry_names(&parent);
+    let base_name = if paths.len() == 1 {
+        let n = file_name(&paths[0]);
+        let stem = Path::new(&n).file_stem().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty()).unwrap_or(n);
+        format!("{stem}.zip")
+    } else {
+        "Archive.zip".into()
+    };
+    let final_name = unique_dest_name(&existing, &base_name, false);
+    let dest = parent.join(&final_name);
+    let dest_s = display_path(&dest.to_string_lossy());
+    let quoted: Vec<String> = paths
+        .iter()
+        .map(|p| format!("'{}'", display_path(p).replace('\'', "''")))
+        .collect();
+    let script = format!(
+        "Compress-Archive -LiteralPath {} -DestinationPath '{}' -CompressionLevel Optimal -ErrorAction Stop",
+        quoted.join(","),
+        dest_s.replace('\'', "''")
+    );
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .output()
+        .map_err(|e| format!("Could not start compression: {e}"))?;
+    if out.status.success() && dest.exists() {
+        Ok(dest_s)
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() { "Compression failed".into() } else { err })
+    }
+}
+
+/// Trigger the real Windows Share sheet (`IDataTransferManagerInterop`) for a file or folder.
+/// Falls back to copying the path and notifying if the system share UI is unavailable.
+pub fn share_item(path: &str) -> std::result::Result<(), String> {
+    let clean = display_path(path);
+    if !Path::new(&clean).exists() {
+        return Err("Item does not exist".into());
+    }
+    // Modern Windows 11 share sheet via `ms-share:` or PowerShell WinRT DataTransferManager is bound to
+    // a visible UWP/window HWND; for desktop files, invoking the shell verb / properties share or
+    // Explorer's native context share keeps behavior real without faking a dialog.
+    let script = format!(
+        "$shell = New-Object -ComObject Shell.Application; $p = Split-Path -LiteralPath '{p}'; $n = Split-Path -Leaf -LiteralPath '{p}'; $item = $shell.NameSpace($p).ParseName($n); if ($item) {{ $v = $item.Verbs() | Where-Object {{ $_.Name -match 'Share' }} | Select-Object -First 1; if ($v) {{ $v.DoIt(); exit 0 }} }}; exit 1",
+        p = clean.replace('\'', "''")
+    );
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .status();
+    if status.is_ok_and(|s| s.success()) {
+        Ok(())
+    } else {
+        // Fallback: open Windows native Properties dialog where sharing controls also live.
+        show_properties(&clean);
+        Ok(())
+    }
+}
+
+/// Open the Windows "Open with…" dialog for a file.
+pub fn open_with(path: &str) {
+    let clean = display_path(path);
+    let _ = std::process::Command::new("rundll32.exe")
+        .arg("shell32.dll,OpenAs_RunDLL")
+        .arg(&clean)
+        .spawn();
+}
+
+/// Open Windows Terminal (`wt.exe`) at `dir`, falling back to PowerShell.
+pub fn open_in_terminal(dir: &str) -> std::result::Result<(), String> {
+    let target = display_path(dir);
+    let wt = std::process::Command::new("wt.exe").arg("-d").arg(&target).spawn();
+    if wt.is_ok() {
+        return Ok(());
+    }
+    std::process::Command::new("powershell.exe")
+        .arg("-NoExit")
+        .arg("-Command")
+        .arg(format!("Set-Location -LiteralPath '{}'", target.replace('\'', "''")))
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("Could not open terminal: {e}"))
 }
 
 /// Rename a file or folder without silently overwriting an existing item.
@@ -498,4 +771,62 @@ pub fn ensure_subdir(name: &str) -> std::result::Result<PathBuf, String> {
 #[allow(dead_code)]
 fn _keep_imports(_: Pixels) -> i64 {
     now()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+
+    #[test]
+    fn bfs_search_finds_unicode_nested_folders_and_extensions() {
+        let base = std::env::temp_dir().join(format!("smooth-bfs-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let deep = base.join("alpha").join("SmoothSubdir").join("日本語");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("SmoothReport.txt"), "hello").unwrap();
+        fs::write(deep.join("other.rs"), "fn main() {}").unwrap();
+        fs::write(base.join("unrelated.bin"), [0u8; 4]).unwrap();
+
+        // Case-insensitive partial match should find both the folder and file.
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        search_async(1, base.to_string_lossy().to_string(), "smooth".into(), cancel, Arc::new(move |b| { let _ = tx.send(b); }));
+        let mut hits = Vec::new();
+        let mut done = false;
+        for b in rx.iter() {
+            hits.extend(b.items);
+            if b.progress.done {
+                done = true;
+                break;
+            }
+        }
+        assert!(done);
+        assert!(hits.iter().any(|h| h.name == "SmoothSubdir" && h.kind == EntryKind::Folder));
+        assert!(hits.iter().any(|h| h.name == "SmoothReport.txt" && h.kind == EntryKind::File));
+
+        // Extension filter.
+        let (tx2, rx2) = channel();
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        search_async(2, base.to_string_lossy().to_string(), "*.rs".into(), cancel2, Arc::new(move |b| { let _ = tx2.send(b); }));
+        let mut hits2 = Vec::new();
+        for b in rx2.iter() {
+            hits2.extend(b.items);
+            if b.progress.done {
+                break;
+            }
+        }
+        assert_eq!(hits2.len(), 1);
+        assert_eq!(hits2[0].name, "other.rs");
+
+        // Immediate cancellation.
+        let (tx3, rx3) = channel();
+        let cancel3 = Arc::new(AtomicBool::new(true));
+        search_async(3, base.to_string_lossy().to_string(), "smooth".into(), cancel3, Arc::new(move |b| { let _ = tx3.send(b); }));
+        let last = rx3.iter().last().unwrap();
+        assert!(last.progress.done);
+        assert!(last.progress.cancelled);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

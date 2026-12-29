@@ -88,6 +88,7 @@ fn surface_no(s: Slot) -> usize {
 fn encode(s: Slot, p: Place) -> usize {
     let (part, n) = match p {
         Place::Chrome(n) => (0, n),
+        Place::Popup(n) => (1, n),
         Place::Body(n) => (2, n),
         Place::Day(n) => (3, n),
     };
