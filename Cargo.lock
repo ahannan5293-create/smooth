@@ -124,14 +124,14 @@ dependencies = [
 
 [[package]]
 name = "controller-core"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "controller-input"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "controller-profiles",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "controller-layout"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "serde",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "controller-net"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "controller-protocol",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "controller-profiles"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "controller-layout",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "controller-protocol"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "controller-core",
  "serde",
