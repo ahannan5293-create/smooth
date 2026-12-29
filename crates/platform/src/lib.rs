@@ -6,6 +6,8 @@ pub mod agents;
 pub mod apps;
 pub mod audio;
 pub mod clipboard;
+pub mod controller_backend;
+pub mod controller_host;
 pub mod files;
 pub mod fps;
 pub mod image;

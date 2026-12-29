@@ -65,6 +65,7 @@ pub enum Msg {
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
+    Controller(Box<os::controller_host::HostSnapshot>),
     /// User chose a local video file in the picker and clicked OK.
     VideoChosen(String),
     /// Decoded preview frame and dominant accent for a local video.

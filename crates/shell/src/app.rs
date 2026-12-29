@@ -229,6 +229,7 @@ pub struct App {
     live_wallpaper: Option<os::live_wallpaper::Controller>,
     /// Local HTTP file-transfer server for Quick Share, active only during a sharing session.
     quick_share: Option<os::quickshare::ServerHandle>,
+    pub controller: os::controller_host::ControllerHost,
     quit: bool,
 }
 
@@ -265,6 +266,10 @@ impl App {
             clips: jobs::clips(&link),
             loader: Loader::new(&link),
         };
+        let ctrl_link = link.clone();
+        let controller = os::controller_host::ControllerHost::new(std::sync::Arc::new(move |snap| {
+            ctrl_link.send(Msg::Controller(Box::new(snap)));
+        }));
         let mut a = App {
             gfx,
             st,
@@ -323,6 +328,7 @@ impl App {
             fps_monitor: None,
             live_wallpaper: None,
             quick_share: None,
+            controller,
             quit: false,
         };
         a.tidy();
@@ -1125,6 +1131,10 @@ impl App {
             Msg::Wallpapers(v) => {
                 st.wallpapers = v;
                 self.dirty |= topic::WALL;
+            }
+            Msg::Controller(snap) => {
+                st.controller = *snap;
+                self.dirty |= topic::VIEW;
             }
             Msg::VideoChosen(path) => {
                 os::live_wallpaper::log(&format!("app received VideoChosen: {path}"));
@@ -1939,6 +1949,7 @@ impl App {
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
             What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Controller) => self.controller.refresh_diagnostics(),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -2409,6 +2420,7 @@ impl App {
         self.screen_time();
         self.save();
         self.fps_monitor = None;
+        self.controller.stop();
         if let Some(mut srv) = self.quick_share.take() {
             srv.stop();
         }

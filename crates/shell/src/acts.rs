@@ -352,6 +352,17 @@ impl App {
                 self.set(|c| c.wallpaper.muted ^= true);
                 self.sync_live_wallpaper();
             }
+
+            Act::ControllerStart => self.controller.start(),
+            Act::ControllerStop => self.controller.stop(),
+            Act::ControllerRegenerate => self.controller.regenerate_session(),
+            Act::ControllerApprove => self.controller.approve(),
+            Act::ControllerReject => self.controller.reject(),
+            Act::ControllerDisconnect => self.controller.disconnect(),
+            Act::ControllerProfile(id) => self.controller.set_profile(id),
+            Act::ControllerTest => self.controller.toggle_test_mode(),
+            Act::ControllerRefreshDiag => self.controller.refresh_diagnostics(),
+
             Act::ScreenDay(d) => {
                 self.st.screen_day = d.clamp(-59, 0);
                 self.dirty |= topic::VIEW | topic::SCREEN;
